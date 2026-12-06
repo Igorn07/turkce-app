@@ -34,6 +34,7 @@
       soundMuted: false,
       ttsEngine: 'native', // 'native' | 'gemini'
       aiModel: AI.DEFAULT_MODEL,
+      aiVerified: false,
       dialogueSpeed: 1.0,
       completedLessons: {},
       completedMissions: {},
@@ -75,10 +76,12 @@
 
   function setApiKey(val) {
     apiKey = (val || '').trim();
+    state.aiVerified = false;
     try {
       if (apiKey) localStorage.setItem(API_KEY_STORAGE, apiKey);
       else localStorage.removeItem(API_KEY_STORAGE);
     } catch (_) {}
+    saveState();
     updateTopbar();
   }
 
@@ -254,8 +257,9 @@
 
     if (aiBtn && aiLbl) {
       const hasKey = Boolean(getApiKey());
-      aiBtn.classList.toggle('ai-on', hasKey);
-      aiLbl.textContent = hasKey ? 'AI ✓' : 'AI ключ';
+      aiBtn.classList.toggle('ai-on', hasKey && Boolean(state.aiVerified));
+      aiBtn.classList.toggle('ai-warn', hasKey && !state.aiVerified);
+      aiLbl.textContent = !hasKey ? 'AI ключ' : state.aiVerified ? 'AI ✓' : 'AI ?';
     }
     if (streakEl) {
       streakEl.textContent = `🔥 ${state.streak || 0}`;
@@ -336,17 +340,19 @@
       <section class="card">
         <div class="section-head">
           <h3 class="section-title">Безкоштовний AI-співрозмовник</h3>
-          <span class="badge ${hasKey ? 'badge-emerald' : 'badge-amber'}">${hasKey ? 'Підключено' : 'Не підключено'}</span>
+          <span class="badge ${!hasKey ? 'badge-amber' : state.aiVerified ? 'badge-emerald' : 'badge-amber'}">${!hasKey ? 'Не підключено' : state.aiVerified ? 'Підключено' : 'Не перевірено'}</span>
         </div>
         <p class="muted" style="margin:0 0 10px">
           ${
-            hasKey
-              ? `Активна модель <code>${esc(state.aiModel)}</code> (Google AI Studio Free Tier). Можеш говорити голосом у вкладках «Діалоги» та «Тренажер».`
-              : 'Додай безкоштовний ключ з Google AI Studio за 1 хвилину, щоб тренувати живе мовлення голосом. Уроки, LEGO, словник і демо-діалоги вже працюють офлайн!'
+            !hasKey
+              ? 'Додай безкоштовний ключ з Google AI Studio за 1 хвилину, щоб тренувати живе мовлення голосом. Уроки, LEGO, словник і демо-діалоги вже працюють офлайн!'
+              : state.aiVerified
+                ? `Активна модель <code>${esc(state.aiModel)}</code> (Google AI Studio Free Tier). Можеш говорити голосом у вкладках «Діалоги» та «Тренажер».`
+                : 'Ключ збережено, але з’єднання ще не підтверджено. Натисни нижче й перевір ключ.'
           }
         </p>
-        <button class="btn ${hasKey ? 'btn-ghost' : 'btn-amber'} btn-block" id="btn-today-ai-setup">
-          ${hasKey ? '⚙️ Керувати ключем та голосом TTS' : '🔑 Підключити безкоштовний Google AI Studio'}
+        <button class="btn ${hasKey && state.aiVerified ? 'btn-ghost' : 'btn-amber'} btn-block" id="btn-today-ai-setup">
+          ${!hasKey ? '🔑 Підключити безкоштовний Google AI Studio' : state.aiVerified ? '⚙️ Керувати ключем та голосом TTS' : '🔑 Перевірити ключ Google AI Studio'}
         </button>
       </section>
 
@@ -724,12 +730,14 @@
               <h2 class="section-title">Живі діалоги «Вулиці Аланії»</h2>
               <div class="muted">Обери життєву ситуацію та говори вголос або пиши</div>
             </div>
-            <span class="badge ${hasKey ? 'badge-emerald' : 'badge-amber'}">${hasKey ? 'Gemini AI' : 'Демо-режим'}</span>
+            <span class="badge ${!hasKey ? 'badge-amber' : state.aiVerified ? 'badge-emerald' : 'badge-amber'}">${!hasKey ? 'Демо-режим' : state.aiVerified ? 'Gemini AI' : 'Не перевірено'}</span>
           </div>
           ${
-            hasKey
-              ? `<div class="muted">Модель <code>${esc(state.aiModel)}</code> готова слухати твій голос і м’яко підправляти граматику.</div>`
-              : `<button class="btn btn-amber btn-sm btn-block" id="btn-dlg-connect-key">🔑 Підключити безкоштовний AI-ключ (або спробувати демо нижче)</button>`
+            !hasKey
+              ? `<button class="btn btn-amber btn-sm btn-block" id="btn-dlg-connect-key">🔑 Підключити безкоштовний AI-ключ (або спробувати демо нижче)</button>`
+              : state.aiVerified
+                ? `<div class="muted">Модель <code>${esc(state.aiModel)}</code> готова слухати твій голос і м’яко підправляти граматику.</div>`
+                : `<button class="btn btn-amber btn-sm btn-block" id="btn-dlg-connect-key">⚠️ Ключ збережено, але ще не перевірено — натисни для тесту</button>`
           }
         </section>
 
@@ -920,6 +928,9 @@
 
       if (res.hint_tr) {
         ui.dialogue.lastHint = { tr: res.hint_tr, uk: res.hint_uk || '' };
+      }
+      if (!state.aiVerified) {
+        state.aiVerified = true;
       }
       Audio.playUiTone('ok');
       bumpActivity(40, 1);
@@ -1841,6 +1852,9 @@
             transcript: res.transcript_tr,
             message: res.feedback_uk,
           };
+          if (!state.aiVerified) {
+            state.aiVerified = true;
+          }
           Audio.playUiTone(res.is_correct ? 'ok' : 'err');
           bumpActivity(25, 1);
           render();
@@ -1967,24 +1981,37 @@
         return;
       }
       if (statusEl) statusEl.textContent = '⏳ Перевіряю з’єднання з Google AI Studio…';
-      const check = await AI.testConnection(val.trim(), state.aiModel);
+      const check = await AI.testConnection(val.trim(), state.aiModel, (stepText) => {
+        if (statusEl) statusEl.textContent = `⏳ ${stepText}`;
+      });
       if (check.ok) {
-        Audio.playUiTone('ok');
+        state.aiVerified = true;
         if (check.modelUsed && state.aiModel !== 'auto' && state.aiModel !== check.modelUsed) {
           state.aiModel = check.modelUsed;
-          saveState();
           const sel = document.getElementById('set-ai-model');
           if (sel) sel.value = check.modelUsed;
         }
+        saveState();
+        updateTopbar();
+        Audio.playUiTone('ok');
+        const sec = ((check.elapsedMs || 0) / 1000).toFixed(1);
         if (statusEl) {
-          statusEl.innerHTML = `<span style="color:#6EE7B7">✓ Працює! Модель <code>${esc(check.modelUsed)}</code> відповіла: «${esc(check.reply)}»</span>`;
+          statusEl.innerHTML = `<span style="color:#6EE7B7">✓ Працює! Модель <code>${esc(check.modelUsed)}</code> відповіла за ${sec} с: «${esc(check.reply)}»</span>`;
         }
         render();
       } else {
+        state.aiVerified = false;
+        saveState();
+        updateTopbar();
         Audio.playUiTone('err');
+        const triedInfo = check.modelUsed ? ` (перевірялась модель <code>${esc(check.modelUsed)}</code>)` : '';
+        const timeoutHint = check.isTimeout
+          ? '<div style="margin-top:6px;color:#FDE68A">💡 Запит не вклався у 15 с. Спробуй вимкнути VPN/Private Relay або переключитися між Wi-Fi та мобільним інтернетом, і натисни перевірку ще раз.</div>'
+          : '';
         if (statusEl) {
-          statusEl.innerHTML = `<span style="color:#FDA4AF">✗ Помилка: ${esc(check.errorMessage)}</span>`;
+          statusEl.innerHTML = `<span style="color:#FDA4AF">✗ Помилка${triedInfo}: ${esc(check.errorMessage)}</span>${timeoutHint}`;
         }
+        render();
       }
       return;
     }

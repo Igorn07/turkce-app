@@ -1,6 +1,6 @@
 /**
- * Türkçe LEGO — Безкоштовний клієнт Google AI Studio (v1beta generateContent + автопідбір Flash-моделей)
- * Підтримує нові ключі авторизації (AQ....) та класичні ключі (AIza...), без CORS-конфліктів у Safari / GitHub Pages.
+ * Türkçe LEGO — Безкоштовний клієнт Google AI Studio (v1beta generateContent + автопідбір швидких Flash-моделей)
+ * Підтримує ключі авторизації (AQ....) та класичні ключі (AIza...), без CORS-конфліктів у Safari / GitHub Pages.
  */
 (function (global) {
   'use strict';
@@ -12,20 +12,21 @@
   const TTS_MODEL = 'gemini-3.8-flash-tts';
 
   const PREFERRED_ORDER = [
-    'gemini-2.5-flash',
-    'gemini-3.8-flash',
-    'gemini-3.6-flash',
-    'gemini-3.5-flash-lite',
     'gemini-2.5-flash-lite',
+    'gemini-3.5-flash-lite',
     'gemini-2.0-flash',
+    'gemini-2.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
     'gemini-flash-latest',
   ];
 
   const STATIC_FALLBACKS = [
-    'gemini-2.5-flash',
     'gemini-2.5-flash-lite',
-    'gemini-2.0-flash',
     'gemini-3.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash',
+    'gemini-3.6-flash',
     'gemini-3.8-flash',
   ];
 
@@ -113,7 +114,7 @@
     return JSON.parse(clean);
   }
 
-  async function fetchJsonWithTimeout(url, options, timeoutMs = 25000) {
+  async function fetchJsonWithTimeout(url, options, timeoutMs = 35000) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -128,12 +129,27 @@
         throw err;
       }
       return data;
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || /aborted/i.test(err.message || ''))) {
+        const timeoutErr = new Error('Таймаут з’єднання (сервер Google AI не відповів вчасно)');
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async function postGenerateContent(apiKey, model, payload, timeoutMs = 25000) {
+  function isNetworkOrCorsError(err) {
+    return Boolean(
+      err &&
+        !err.isTimeout &&
+        (err.name === 'TypeError' || /failed to fetch|load failed|network/i.test(err.message || ''))
+    );
+  }
+
+  async function postGenerateContent(apiKey, model, payload, timeoutMs = 35000) {
     const cleanKey = (apiKey || '').trim();
     if (!cleanKey) {
       throw new Error('Не задано ключ Google AI Studio.');
@@ -157,10 +173,9 @@
         timeoutMs
       );
     } catch (err) {
-      // Якщо браузер заблокував preflight CORS (TypeError / Failed to fetch), повторюємо через ?key= без кастомних заголовків
-      const isNetworkOrCors = err && (err.name === 'TypeError' || /failed to fetch|load failed|network/i.test(err.message || ''));
-      if (!isNetworkOrCors) throw err;
+      if (!isNetworkOrCorsError(err)) throw err;
 
+      // 2. Якщо Safari/Chrome заблокував CORS preflight, повторюємо через ?key= без кастомних заголовків
       return await fetchJsonWithTimeout(
         `${url}?key=${encodeURIComponent(cleanKey)}`,
         {
@@ -175,39 +190,65 @@
     }
   }
 
-  async function discoverBestModels(apiKey) {
+  async function discoverBestModels(apiKey, onProgress) {
     const cleanKey = (apiKey || '').trim();
-    if (!cleanKey) return [...STATIC_FALLBACKS];
-
-    if (discoveredModelsCache.has(cleanKey)) {
-      return discoveredModelsCache.get(cleanKey);
+    if (!cleanKey) {
+      return {
+        models: [...STATIC_FALLBACKS],
+        discoveredCount: 0,
+        discoveryError: '',
+        discoveryMs: 0,
+      };
     }
 
+    if (discoveredModelsCache.has(cleanKey)) {
+      const cached = discoveredModelsCache.get(cleanKey);
+      return {
+        models: cached,
+        discoveredCount: cached.length,
+        discoveryError: '',
+        discoveryMs: 0,
+      };
+    }
+
+    if (typeof onProgress === 'function') {
+      onProgress('Перевіряю доступність Google AI Studio…');
+    }
+
+    const t0 = Date.now();
+    const isAuthKey = cleanKey.startsWith('AQ.');
     let data = null;
-    try {
-      // Спочатку GET з ?key= (простий запит без CORS preflight у Safari/Chrome)
-      data = await fetchJsonWithTimeout(
+    let discoveryError = '';
+
+    const tryHeader = () =>
+      fetchJsonWithTimeout(
+        `${BASE_URL}/models?pageSize=100`,
+        {
+          method: 'GET',
+          headers: { 'x-goog-api-key': cleanKey },
+        },
+        8000
+      );
+
+    const tryQuery = () =>
+      fetchJsonWithTimeout(
         `${BASE_URL}/models?key=${encodeURIComponent(cleanKey)}&pageSize=100`,
         { method: 'GET' },
-        12000
+        8000
       );
-    } catch (err) {
-      if (err && (err.status === 401 || err.status === 403 || err.status === 400)) {
-        try {
-          data = await fetchJsonWithTimeout(
-            `${BASE_URL}/models?pageSize=100`,
-            {
-              method: 'GET',
-              headers: { 'x-goog-api-key': cleanKey },
-            },
-            12000
-          );
-        } catch (_) {
-          data = null;
-        }
+
+    try {
+      data = await (isAuthKey ? tryHeader() : tryQuery());
+    } catch (err1) {
+      try {
+        data = await (isAuthKey ? tryQuery() : tryHeader());
+      } catch (err2) {
+        discoveryError = err2?.message || err1?.message || 'Помилка списку моделей';
+        data = null;
       }
     }
 
+    const discoveryMs = Date.now() - t0;
     const rawModels = Array.isArray(data?.models) ? data.models : [];
     const usable = rawModels
       .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
@@ -215,7 +256,12 @@
       .filter((name) => name && !/(tts|image|live|embedding|thinking|vision)/i.test(name));
 
     if (!usable.length) {
-      return [...STATIC_FALLBACKS];
+      return {
+        models: [...STATIC_FALLBACKS],
+        discoveredCount: 0,
+        discoveryError,
+        discoveryMs,
+      };
     }
 
     const ranked = [];
@@ -236,18 +282,30 @@
     }
 
     discoveredModelsCache.set(cleanKey, ranked);
-    return ranked;
+    return {
+      models: ranked,
+      discoveredCount: ranked.length,
+      discoveryError: '',
+      discoveryMs,
+    };
   }
 
-  async function requestWithFallback({ apiKey, preferredModel, buildBody }) {
+  async function requestWithFallback({
+    apiKey,
+    preferredModel,
+    buildBody,
+    onProgress,
+    timeoutMs = 35000,
+    maxTries = 5,
+  }) {
     const cleanKey = (apiKey || '').trim();
-    const discovered = await discoverBestModels(cleanKey);
+    const disc = await discoverBestModels(cleanKey, onProgress);
     const candidates = [];
 
     if (preferredModel && preferredModel !== 'auto') {
       candidates.push(preferredModel);
     }
-    for (const m of discovered) {
+    for (const m of disc.models) {
       if (!candidates.includes(m)) candidates.push(m);
     }
     for (const m of STATIC_FALLBACKS) {
@@ -255,25 +313,45 @@
     }
 
     let lastErr = null;
-    const maxTries = Math.min(candidates.length, 5);
-    for (let i = 0; i < maxTries; i++) {
+    let lastTriedModel = candidates[0] || FALLBACK_MODEL;
+    const triesLimit = Math.min(candidates.length, maxTries);
+
+    for (let i = 0; i < triesLimit; i++) {
       const model = candidates[i];
+      lastTriedModel = model;
+      if (typeof onProgress === 'function') {
+        onProgress(`Тестую модель ${model}…`);
+      }
       try {
-        const json = await postGenerateContent(cleanKey, model, buildBody());
-        return { json, modelUsed: model };
+        const json = await postGenerateContent(cleanKey, model, buildBody(), timeoutMs);
+        return {
+          json,
+          modelUsed: model,
+          discoveredCount: disc.discoveredCount,
+          discoveryError: disc.discoveryError,
+        };
       } catch (err) {
         lastErr = err;
         const canRetry =
           err &&
-          (err.status === 404 ||
+          (err.isTimeout ||
+            err.status === 404 ||
             err.status === 429 ||
             err.status === 503 ||
             err.status === 400 ||
             /quota|rate|overload|unavailable|not found|not supported|deprecated/i.test(err.message || ''));
-        if (!canRetry) throw err;
+        if (!canRetry) {
+          err.lastTriedModel = lastTriedModel;
+          err.discoveredCount = disc.discoveredCount;
+          throw err;
+        }
       }
     }
-    throw lastErr || new Error('Жодна модель Gemini не відповіла.');
+
+    const finalErr = lastErr || new Error('Жодна модель Gemini не відповіла.');
+    finalErr.lastTriedModel = lastTriedModel;
+    finalErr.discoveredCount = disc.discoveredCount;
+    throw finalErr;
   }
 
   async function sendDialogueTurn({
@@ -518,24 +596,38 @@
     return URL.createObjectURL(blob);
   }
 
-  async function testConnection(apiKey, model) {
+  async function testConnection(apiKey, model, onProgress) {
     const cleanKey = (apiKey || '').trim();
     discoveredModelsCache.delete(cleanKey);
+    const t0 = Date.now();
     try {
-      const { json, modelUsed } = await requestWithFallback({
+      const { json, modelUsed, discoveredCount } = await requestWithFallback({
         apiKey: cleanKey,
         preferredModel: model,
+        onProgress,
+        timeoutMs: 15000,
+        maxTries: 3,
         buildBody: () => ({
           contents: [{ role: 'user', parts: [{ text: 'Say strictly one Turkish word: Merhaba' }] }],
           generationConfig: { maxOutputTokens: 30 },
         }),
       });
       const out = extractTextFromGenerateContent(json);
-      return { ok: true, modelUsed, reply: out || 'Merhaba' };
+      return {
+        ok: true,
+        modelUsed,
+        reply: out || 'Merhaba',
+        elapsedMs: Date.now() - t0,
+        discoveredCount: discoveredCount || 0,
+        isTimeout: false,
+      };
     } catch (err) {
       return {
         ok: false,
-        modelUsed: model || DEFAULT_MODEL,
+        modelUsed: (err && err.lastTriedModel) || model || DEFAULT_MODEL,
+        elapsedMs: Date.now() - t0,
+        discoveredCount: (err && err.discoveredCount) || 0,
+        isTimeout: Boolean(err && err.isTimeout),
         errorMessage: err ? err.message : 'Помилка з’єднання',
       };
     }
@@ -545,6 +637,7 @@
     DEFAULT_MODEL,
     FALLBACK_MODEL,
     TTS_MODEL,
+    PREFERRED_ORDER,
     discoverBestModels,
     extractTextFromGenerateContent,
     extractTextFromInteraction,

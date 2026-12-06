@@ -139,6 +139,16 @@ button, input, select, textarea {
   color: #A7F3D0;
 }
 
+.pill-btn.ai-warn .status-dot {
+  background: var(--amber);
+  box-shadow: 0 0 8px var(--amber);
+}
+
+.pill-btn.ai-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #FDE68A;
+}
+
 .streak-pill {
   background: var(--amber-soft);
   border: 1px solid rgba(245, 158, 11, 0.35);
