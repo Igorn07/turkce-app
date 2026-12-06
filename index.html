@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0B1118">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Türkçe LEGO">
+  <meta name="description" content="Інтерактивний тренажер турецької мови для життя в Аланії за методом Петрова з безкоштовними AI-діалогами.">
+  <title>Türkçe LEGO — Аланія · Метод Петрова</title>
+
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <img src="./icon-192.png" alt="Türkçe LEGO" class="brand-logo">
+        <div>
+          <h1 class="brand-title">TÜRKÇE LEGO</h1>
+          <div id="topbar-subtitle" class="brand-sub">Аланія · Метод Петрова</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-ai-status" class="pill-btn" type="button" title="Статус безкоштовного AI">
+          <span class="status-dot"></span>
+          <span id="ai-status-label">AI</span>
+        </button>
+        <div id="streak-pill" class="streak-pill" title="Дні поспіль">🔥 0</div>
+        <button id="btn-sound-global" class="icon-btn" type="button" aria-label="Звук" title="Увімкнути або вимкнути звук">🔊</button>
+        <button id="btn-open-settings" class="icon-btn" type="button" aria-label="Налаштування" title="Налаштування, AI-ключ та бекап">⚙️</button>
+      </div>
+    </header>
+
+    <!-- Main Scrollable View -->
+    <main id="main-view" class="main-view"></main>
+
+    <!-- 5-Tab Bottom Bar -->
+    <nav class="tabbar" aria-label="Навігація">
+      <button class="tab-btn active" data-tab="today" type="button">
+        <span class="tab-ico">☀️</span>
+        <span class="tab-lbl">Сьогодні</span>
+      </button>
+      <button class="tab-btn" data-tab="petrov" type="button">
+        <span class="tab-ico">🧱</span>
+        <span class="tab-lbl">Петров</span>
+      </button>
+      <button class="tab-btn" data-tab="dialogue" type="button">
+        <span class="tab-ico">💬</span>
+        <span class="tab-lbl">Діалоги</span>
+      </button>
+      <button class="tab-btn" data-tab="drill" type="button">
+        <span class="tab-ico">🎙️</span>
+        <span class="tab-lbl">Тренажер</span>
+      </button>
+      <button class="tab-btn" data-tab="vocab" type="button">
+        <span class="tab-ico">🗂️</span>
+        <span class="tab-lbl">Словник</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Full-Screen Lesson Overlay -->
+  <section id="lesson-overlay" class="overlay-screen hidden" aria-hidden="true"></section>
+
+  <!-- Reusable Bottom Sheet Modal -->
+  <div id="modal-overlay" class="modal-overlay hidden" aria-hidden="true">
+    <div class="modal-sheet" role="dialog" aria-modal="true">
+      <div class="modal-handle"></div>
+      <div id="modal-content"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="engine.js"></script>
+  <script src="data.js"></script>
+  <script src="ai.js"></script>
+  <script src="audio.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

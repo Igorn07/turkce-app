@@ -1,0 +1,26 @@
+{
+  "name": "Türkçe LEGO — Аланія · Метод Петрова",
+  "short_name": "Türkçe LEGO",
+  "description": "Інтерактивний додаток для вивчення турецької мови на базовому рівні з конструктором граматики, тренажером мовлення, словником SRS та AI-діалогами.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0B1118",
+  "theme_color": "#0B1118",
+  "lang": "uk",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
