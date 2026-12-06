@@ -1,15 +1,47 @@
 /**
- * Türkçe LEGO — Безкоштовний клієнт Google AI Studio (Gemini Interactions REST API)
- * Моделі Free Tier: gemini-3.8-flash (основна) + gemini-3.5-flash-lite (резерв) + gemini-3.8-flash-tts (голос)
+ * Türkçe LEGO — Безкоштовний клієнт Google AI Studio (v1beta generateContent + автопідбір Flash-моделей)
+ * Підтримує нові ключі авторизації (AQ....) та класичні ключі (AIza...), без CORS-конфліктів у Safari / GitHub Pages.
  */
 (function (global) {
   'use strict';
 
-  const ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-  const API_REVISION = '2026-05-20';
-  const DEFAULT_MODEL = 'gemini-3.8-flash';
-  const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+  const BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+  const INTERACTIONS_URL = `${BASE_URL}/interactions`;
+  const DEFAULT_MODEL = 'auto';
+  const FALLBACK_MODEL = 'gemini-2.5-flash-lite';
   const TTS_MODEL = 'gemini-3.8-flash-tts';
+
+  const PREFERRED_ORDER = [
+    'gemini-2.5-flash',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-flash-latest',
+  ];
+
+  const STATIC_FALLBACKS = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+  ];
+
+  const discoveredModelsCache = new Map();
+
+  function extractTextFromGenerateContent(json) {
+    if (!json || typeof json !== 'object') return '';
+    const parts = json.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      const texts = parts
+        .filter((p) => p && typeof p.text === 'string')
+        .map((p) => p.text);
+      if (texts.length) return texts.join('\n').trim();
+    }
+    return extractTextFromInteraction(json);
+  }
 
   function extractTextFromInteraction(json) {
     if (!json || typeof json !== 'object') return '';
@@ -81,25 +113,11 @@
     return JSON.parse(clean);
   }
 
-  async function postInteraction(apiKey, payload, timeoutMs = 25000) {
-    if (!apiKey || !apiKey.trim()) {
-      throw new Error('Не задано ключ Google AI Studio.');
-    }
+  async function fetchJsonWithTimeout(url, options, timeoutMs = 25000) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-
     try {
-      const resp = await fetch(ENDPOINT, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey.trim(),
-          'Api-Revision': API_REVISION,
-        },
-        body: JSON.stringify(payload),
-        signal: ctrl.signal,
-      });
-
+      const resp = await fetch(url, { ...options, signal: ctrl.signal });
       const data = await resp.json().catch(() => null);
       if (!resp.ok) {
         const msg =
@@ -115,27 +133,147 @@
     }
   }
 
-  async function requestWithFallback({ apiKey, preferredModel, buildBody }) {
-    const primary = preferredModel || DEFAULT_MODEL;
-    const secondary = primary === FALLBACK_MODEL ? DEFAULT_MODEL : FALLBACK_MODEL;
-
-    try {
-      const json = await postInteraction(apiKey, buildBody(primary));
-      return { json, modelUsed: primary };
-    } catch (err) {
-      const shouldRetry =
-        err &&
-        (err.status === 429 ||
-          err.status === 503 ||
-          err.status === 404 ||
-          /quota|rate|overload|unavailable|not found/i.test(err.message || ''));
-
-      if (shouldRetry && secondary !== primary) {
-        const json = await postInteraction(apiKey, buildBody(secondary));
-        return { json, modelUsed: secondary };
-      }
-      throw err;
+  async function postGenerateContent(apiKey, model, payload, timeoutMs = 25000) {
+    const cleanKey = (apiKey || '').trim();
+    if (!cleanKey) {
+      throw new Error('Не задано ключ Google AI Studio.');
     }
+    const cleanModel = String(model || '').replace(/^models\//, '');
+    const url = `${BASE_URL}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+    const bodyStr = JSON.stringify(payload);
+
+    // 1. Спроба через заголовок x-goog-api-key (рекомендовано для ключів AQ. і AIza.)
+    try {
+      return await fetchJsonWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cleanKey,
+          },
+          body: bodyStr,
+        },
+        timeoutMs
+      );
+    } catch (err) {
+      // Якщо браузер заблокував preflight CORS (TypeError / Failed to fetch), повторюємо через ?key= без кастомних заголовків
+      const isNetworkOrCors = err && (err.name === 'TypeError' || /failed to fetch|load failed|network/i.test(err.message || ''));
+      if (!isNetworkOrCors) throw err;
+
+      return await fetchJsonWithTimeout(
+        `${url}?key=${encodeURIComponent(cleanKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: bodyStr,
+        },
+        timeoutMs
+      );
+    }
+  }
+
+  async function discoverBestModels(apiKey) {
+    const cleanKey = (apiKey || '').trim();
+    if (!cleanKey) return [...STATIC_FALLBACKS];
+
+    if (discoveredModelsCache.has(cleanKey)) {
+      return discoveredModelsCache.get(cleanKey);
+    }
+
+    let data = null;
+    try {
+      // Спочатку GET з ?key= (простий запит без CORS preflight у Safari/Chrome)
+      data = await fetchJsonWithTimeout(
+        `${BASE_URL}/models?key=${encodeURIComponent(cleanKey)}&pageSize=100`,
+        { method: 'GET' },
+        12000
+      );
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403 || err.status === 400)) {
+        try {
+          data = await fetchJsonWithTimeout(
+            `${BASE_URL}/models?pageSize=100`,
+            {
+              method: 'GET',
+              headers: { 'x-goog-api-key': cleanKey },
+            },
+            12000
+          );
+        } catch (_) {
+          data = null;
+        }
+      }
+    }
+
+    const rawModels = Array.isArray(data?.models) ? data.models : [];
+    const usable = rawModels
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter((name) => name && !/(tts|image|live|embedding|thinking|vision)/i.test(name));
+
+    if (!usable.length) {
+      return [...STATIC_FALLBACKS];
+    }
+
+    const ranked = [];
+    for (const pref of PREFERRED_ORDER) {
+      if (usable.includes(pref) && !ranked.includes(pref)) {
+        ranked.push(pref);
+      }
+    }
+    for (const m of usable) {
+      if (/^gemini-.*flash/i.test(m) && !ranked.includes(m)) {
+        ranked.push(m);
+      }
+    }
+    for (const m of usable) {
+      if (!ranked.includes(m)) {
+        ranked.push(m);
+      }
+    }
+
+    discoveredModelsCache.set(cleanKey, ranked);
+    return ranked;
+  }
+
+  async function requestWithFallback({ apiKey, preferredModel, buildBody }) {
+    const cleanKey = (apiKey || '').trim();
+    const discovered = await discoverBestModels(cleanKey);
+    const candidates = [];
+
+    if (preferredModel && preferredModel !== 'auto') {
+      candidates.push(preferredModel);
+    }
+    for (const m of discovered) {
+      if (!candidates.includes(m)) candidates.push(m);
+    }
+    for (const m of STATIC_FALLBACKS) {
+      if (!candidates.includes(m)) candidates.push(m);
+    }
+
+    let lastErr = null;
+    const maxTries = Math.min(candidates.length, 5);
+    for (let i = 0; i < maxTries; i++) {
+      const model = candidates[i];
+      try {
+        const json = await postGenerateContent(cleanKey, model, buildBody());
+        return { json, modelUsed: model };
+      } catch (err) {
+        lastErr = err;
+        const canRetry =
+          err &&
+          (err.status === 404 ||
+            err.status === 429 ||
+            err.status === 503 ||
+            err.status === 400 ||
+            /quota|rate|overload|unavailable|not found|not supported|deprecated/i.test(err.message || ''));
+        if (!canRetry) throw err;
+      }
+    }
+    throw lastErr || new Error('Жодна модель Gemini не відповіла.');
   }
 
   async function sendDialogueTurn({
@@ -165,7 +303,7 @@
       '7) У new_words дай 1–2 корисні слова з твоєї репліки у форматі {tr, uk}.',
     ].join('\n');
 
-    const inputItems = [];
+    const parts = [];
     const textLines = [];
     if (recentHistory) {
       textLines.push('Контекст діалогу:\n' + recentHistory);
@@ -176,32 +314,33 @@
       textLines.push('Прослухай голосове повідомлення Ігоря турецькою, розпізнай його та продовж діалог.');
     }
 
-    inputItems.push({ type: 'text', text: textLines.join('\n\n') });
+    parts.push({ text: textLines.join('\n\n') });
     if (audioPayload && audioPayload.base64) {
-      inputItems.push({
-        type: 'audio',
-        data: audioPayload.base64,
-        mime_type: audioPayload.mimeType || 'audio/mp4',
+      parts.push({
+        inlineData: {
+          mimeType: audioPayload.mimeType || 'audio/mp4',
+          data: audioPayload.base64,
+        },
       });
     }
 
     const schema = {
-      type: 'object',
+      type: 'OBJECT',
       properties: {
-        user_transcript_tr: { type: 'string' },
-        reply_tr: { type: 'string' },
-        reply_uk: { type: 'string' },
-        correction_uk: { type: 'string' },
-        better_tr: { type: 'string' },
-        hint_tr: { type: 'string' },
-        hint_uk: { type: 'string' },
+        user_transcript_tr: { type: 'STRING' },
+        reply_tr: { type: 'STRING' },
+        reply_uk: { type: 'STRING' },
+        correction_uk: { type: 'STRING' },
+        better_tr: { type: 'STRING' },
+        hint_tr: { type: 'STRING' },
+        hint_uk: { type: 'STRING' },
         new_words: {
-          type: 'array',
+          type: 'ARRAY',
           items: {
-            type: 'object',
+            type: 'OBJECT',
             properties: {
-              tr: { type: 'string' },
-              uk: { type: 'string' },
+              tr: { type: 'STRING' },
+              uk: { type: 'STRING' },
             },
             required: ['tr', 'uk'],
           },
@@ -222,22 +361,18 @@
     const { json, modelUsed } = await requestWithFallback({
       apiKey,
       preferredModel: model,
-      buildBody: (m) => ({
-        model: m,
-        system_instruction: systemInstruction,
-        input: inputItems,
-        generation_config: {
-          max_output_tokens: 700,
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema,
+      buildBody: () => ({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          maxOutputTokens: 700,
+          responseMimeType: 'application/json',
+          responseSchema: schema,
         },
       }),
     });
 
-    const parsed = parseJsonSafe(extractTextFromInteraction(json));
+    const parsed = parseJsonSafe(extractTextFromGenerateContent(json));
     return {
       modelUsed,
       user_transcript_tr: parsed.user_transcript_tr || userText || '',
@@ -266,9 +401,8 @@
       'У feedback_uk поясни коротко (1–2 речення), що вийшло добре або який афікс варто поправити.',
     ].join('\n');
 
-    const inputItems = [
+    const parts = [
       {
-        type: 'text',
         text: [
           `Завдання українською: "${targetUk}"`,
           `Орієнтовний еталон: "${expectedTr}"`,
@@ -278,20 +412,21 @@
     ];
 
     if (audioPayload && audioPayload.base64) {
-      inputItems.push({
-        type: 'audio',
-        data: audioPayload.base64,
-        mime_type: audioPayload.mimeType || 'audio/mp4',
+      parts.push({
+        inlineData: {
+          mimeType: audioPayload.mimeType || 'audio/mp4',
+          data: audioPayload.base64,
+        },
       });
     }
 
     const schema = {
-      type: 'object',
+      type: 'OBJECT',
       properties: {
-        transcript_tr: { type: 'string' },
-        is_correct: { type: 'boolean' },
-        feedback_uk: { type: 'string' },
-        corrected_tr: { type: 'string' },
+        transcript_tr: { type: 'STRING' },
+        is_correct: { type: 'BOOLEAN' },
+        feedback_uk: { type: 'STRING' },
+        corrected_tr: { type: 'STRING' },
       },
       required: ['transcript_tr', 'is_correct', 'feedback_uk', 'corrected_tr'],
     };
@@ -299,22 +434,18 @@
     const { json, modelUsed } = await requestWithFallback({
       apiKey,
       preferredModel: model,
-      buildBody: (m) => ({
-        model: m,
-        system_instruction: systemInstruction,
-        input: inputItems,
-        generation_config: {
-          max_output_tokens: 450,
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema,
+      buildBody: () => ({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          maxOutputTokens: 450,
+          responseMimeType: 'application/json',
+          responseSchema: schema,
         },
       }),
     });
 
-    const parsed = parseJsonSafe(extractTextFromInteraction(json));
+    const parsed = parseJsonSafe(extractTextFromGenerateContent(json));
     return {
       modelUsed,
       transcript_tr: parsed.transcript_tr || userText || '',
@@ -326,7 +457,8 @@
 
   async function synthesizeSpeech(text, apiKey) {
     const cleanText = String(text || '').trim();
-    if (!cleanText || !apiKey) {
+    const cleanKey = String(apiKey || '').trim();
+    if (!cleanText || !cleanKey) {
       throw new Error('Відсутній текст або API-ключ');
     }
 
@@ -359,7 +491,19 @@
       },
     };
 
-    const json = await postInteraction(apiKey, payload, 20000);
+    const json = await fetchJsonWithTimeout(
+      INTERACTIONS_URL,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanKey,
+        },
+        body: JSON.stringify(payload),
+      },
+      20000
+    );
+
     const audioObj = extractAudioBase64FromInteraction(json);
     if (!audioObj || !audioObj.data) {
       throw new Error('Модель не повернула аудіо');
@@ -375,17 +519,18 @@
   }
 
   async function testConnection(apiKey, model) {
+    const cleanKey = (apiKey || '').trim();
+    discoveredModelsCache.delete(cleanKey);
     try {
       const { json, modelUsed } = await requestWithFallback({
-        apiKey,
+        apiKey: cleanKey,
         preferredModel: model,
-        buildBody: (m) => ({
-          model: m,
-          input: 'Say strictly one Turkish word: Merhaba',
-          generation_config: { max_output_tokens: 30 },
+        buildBody: () => ({
+          contents: [{ role: 'user', parts: [{ text: 'Say strictly one Turkish word: Merhaba' }] }],
+          generationConfig: { maxOutputTokens: 30 },
         }),
       });
-      const out = extractTextFromInteraction(json);
+      const out = extractTextFromGenerateContent(json);
       return { ok: true, modelUsed, reply: out || 'Merhaba' };
     } catch (err) {
       return {
@@ -400,6 +545,8 @@
     DEFAULT_MODEL,
     FALLBACK_MODEL,
     TTS_MODEL,
+    discoverBestModels,
+    extractTextFromGenerateContent,
     extractTextFromInteraction,
     extractAudioBase64FromInteraction,
     sendDialogueTurn,

@@ -1256,7 +1256,7 @@
           2. Ключ зберігається <strong>тільки на твоєму iPhone</strong> і не потрапляє на GitHub.
         </p>
         <div style="display:flex;gap:6px;margin-bottom:8px">
-          <input id="set-api-key" class="text-input" type="password" placeholder="Встав ключ AIza..." value="${esc(currentKey)}">
+          <input id="set-api-key" class="text-input" type="password" placeholder="Встав ключ (AQ.... або AIza...)" value="${esc(currentKey)}">
           <button type="button" class="btn btn-sm" id="btn-toggle-key-vis">👁️</button>
         </div>
         <div class="btn-row">
@@ -1269,8 +1269,11 @@
       <div class="card" style="margin-bottom:12px">
         <label class="muted" style="display:block;margin-bottom:4px">Модель AI (Free Tier):</label>
         <select id="set-ai-model" class="select-input" style="margin-bottom:10px">
-          <option value="gemini-3.8-flash" ${state.aiModel === 'gemini-3.8-flash' ? 'selected' : ''}>gemini-3.8-flash (рекомендовано)</option>
-          <option value="gemini-3.5-flash-lite" ${state.aiModel === 'gemini-3.5-flash-lite' ? 'selected' : ''}>gemini-3.5-flash-lite (ультрашвидка)</option>
+          <option value="auto" ${state.aiModel === 'auto' ? 'selected' : ''}>Автовибір найкращої Flash-моделі (рекомендовано)</option>
+          <option value="gemini-2.5-flash" ${state.aiModel === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash</option>
+          <option value="gemini-2.5-flash-lite" ${state.aiModel === 'gemini-2.5-flash-lite' ? 'selected' : ''}>gemini-2.5-flash-lite</option>
+          <option value="gemini-3.5-flash-lite" ${state.aiModel === 'gemini-3.5-flash-lite' ? 'selected' : ''}>gemini-3.5-flash-lite</option>
+          <option value="gemini-3.8-flash" ${state.aiModel === 'gemini-3.8-flash' ? 'selected' : ''}>gemini-3.8-flash</option>
         </select>
 
         <label class="muted" style="display:block;margin-bottom:4px">Озвучка турецької:</label>
@@ -1967,6 +1970,12 @@
       const check = await AI.testConnection(val.trim(), state.aiModel);
       if (check.ok) {
         Audio.playUiTone('ok');
+        if (check.modelUsed && state.aiModel !== 'auto' && state.aiModel !== check.modelUsed) {
+          state.aiModel = check.modelUsed;
+          saveState();
+          const sel = document.getElementById('set-ai-model');
+          if (sel) sel.value = check.modelUsed;
+        }
         if (statusEl) {
           statusEl.innerHTML = `<span style="color:#6EE7B7">✓ Працює! Модель <code>${esc(check.modelUsed)}</code> відповіла: «${esc(check.reply)}»</span>`;
         }
