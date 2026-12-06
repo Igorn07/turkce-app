@@ -1,5 +1,5 @@
 // Türkçe LEGO — Service Worker для офлайн-роботи й швидких оновлень на iPhone
-const CACHE_NAME = 'turkce-lego-v1.2.0';
+const CACHE_NAME = 'turkce-lego-v2.0.0';
 
 const ASSETS = [
   './',
@@ -7,6 +7,7 @@ const ASSETS = [
   './styles.css',
   './engine.js',
   './data.js',
+  './vocab-game.js',
   './ai.js',
   './audio.js',
   './app.js',

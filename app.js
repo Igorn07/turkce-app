@@ -1,5 +1,5 @@
 /**
- * Türkçe LEGO — Головна логіка PWA: 5 вкладок, Петров + LEGO, AI-діалоги, Тренажер, SRS-словник та Налаштування
+ * Türkçe LEGO — Головна логіка PWA: 5 вкладок, Петров + LEGO, AI-діалоги, Тренажер із підказками, Ігрова арена слів та Налаштування
  */
 (function () {
   'use strict';
@@ -9,8 +9,16 @@
   const TR_SPECIAL_CHARS = ['ç', 'ğ', 'ı', 'İ', 'ö', 'ş', 'ü'];
   const LEITNER_DAYS = [0, 1, 3, 7, 14, 30];
 
+  const SVG_SOUND_ON =
+    '<svg class="svg-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+  const SVG_SOUND_OFF =
+    '<svg class="svg-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+  const SVG_VOL_SM =
+    '<svg class="svg-ico" style="width:16px;height:16px" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
+
   const Data = window.TURKCE_DATA;
   const Engine = window.TurkishEngine;
+  const Game = window.VocabGame;
   const AI = window.TurkishAI;
   const Audio = window.TurkishAudio;
 
@@ -28,10 +36,14 @@
       todayDate: todayKey(),
       todaySeconds: 0,
       todayPhrases: 0,
+      todayXp: 0,
+      xp: 0,
+      blitzBest: 0,
       streak: 0,
       lastActiveDate: '',
       totalPhrases: 0,
       soundMuted: false,
+      theme: 'dark', // 'dark' | 'light'
       ttsEngine: 'native', // 'native' | 'gemini'
       aiModel: AI.DEFAULT_MODEL,
       aiVerified: false,
@@ -57,6 +69,7 @@
       st.todayDate = today;
       st.todaySeconds = 0;
       st.todayPhrases = 0;
+      st.todayXp = 0;
     }
     return st;
   }
@@ -68,6 +81,15 @@
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (_) {}
+  }
+
+  function applyTheme() {
+    const theme = state.theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = theme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'light' ? '#F6F7F9' : '#090A0D');
+    }
   }
 
   function getApiKey() {
@@ -85,17 +107,22 @@
     updateTopbar();
   }
 
-  function bumpActivity(secondsAdd = 20, phraseAdd = 0) {
+  function bumpActivity(secondsAdd = 20, phraseAdd = 0, xpAdd = 0) {
     const today = todayKey();
     if (state.todayDate !== today) {
       state.todayDate = today;
       state.todaySeconds = 0;
       state.todayPhrases = 0;
+      state.todayXp = 0;
     }
     state.todaySeconds += secondsAdd;
     if (phraseAdd > 0) {
       state.todayPhrases += phraseAdd;
       state.totalPhrases += phraseAdd;
+    }
+    if (xpAdd > 0) {
+      state.todayXp = (state.todayXp || 0) + xpAdd;
+      state.xp = (state.xp || 0) + xpAdd;
     }
 
     if (state.lastActiveDate !== today) {
@@ -142,6 +169,11 @@
       level: 'Усі',
       idx: 0,
       input: '',
+      useBlocks: true,
+      puzzleKey: '',
+      sentencePuzzle: null,
+      assembledIdx: [],
+      showHints: true,
       verdict: null,
       recording: false,
       recorder: null,
@@ -153,10 +185,7 @@
     vocab: {
       category: 'Усі',
       search: '',
-      reviewActive: false,
-      reviewQueue: [],
-      reviewIdx: 0,
-      flipped: false,
+      game: null,
     },
   };
 
@@ -191,9 +220,10 @@
     return [...custom, ...Data.VOCAB];
   }
 
-  function getDueVocab() {
+  function getDueVocab(pool = null) {
     const now = Date.now();
-    return getAllVocab().filter((w) => {
+    const list = pool || getAllVocab();
+    return list.filter((w) => {
       const rec = state.srs[w.id];
       if (!rec) return true;
       return !rec.nextReview || rec.nextReview <= now;
@@ -249,6 +279,34 @@
     `;
   }
 
+  function renderMasteryDots(box = 1) {
+    const filled = Math.max(1, Math.min(5, Number(box) || 1));
+    let html = '<span class="mastery-dots" title="Рівень засвоєння">';
+    for (let i = 1; i <= 5; i++) {
+      html += `<span class="m-dot ${i <= filled ? 'filled' : ''}"></span>`;
+    }
+    html += '</span>';
+    return html;
+  }
+
+  function renderPhraseHintStrip(expectedTr) {
+    const hints = Game.getPhraseHints(expectedTr, getAllVocab(), Data.LEGO_VERBS);
+    if (!hints.length) return '';
+    return `
+      <div class="hint-strip">
+        <div class="muted" style="font-size:11.5px;margin-bottom:6px">📖 Слова-підказки (натисни, щоб почути):</div>
+        <div class="chip-row">
+          ${hints
+            .map(
+              (h) =>
+                `<button type="button" class="hint-chip" data-speak-msg="${esc(h.tr)}"><strong>${esc(h.tr)}</strong> — ${esc(h.uk)}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
   function updateTopbar() {
     const aiBtn = document.getElementById('btn-ai-status');
     const aiLbl = document.getElementById('ai-status-label');
@@ -262,15 +320,26 @@
       aiLbl.textContent = !hasKey ? 'AI ключ' : state.aiVerified ? 'AI ✓' : 'AI ?';
     }
     if (streakEl) {
-      streakEl.textContent = `🔥 ${state.streak || 0}`;
+      streakEl.textContent = `${state.streak || 0}д`;
     }
     if (soundBtn) {
-      soundBtn.textContent = state.soundMuted ? '🔇' : '🔊';
+      soundBtn.innerHTML = state.soundMuted ? SVG_SOUND_OFF : SVG_SOUND_ON;
     }
     Audio.setMuted(state.soundMuted);
   }
 
+  function stopArenaTimers() {
+    if (ui.vocab.game && ui.vocab.game.timerId) {
+      clearInterval(ui.vocab.game.timerId);
+      ui.vocab.game.timerId = null;
+    }
+  }
+
   function switchTab(tabName) {
+    if (ui.tab === 'vocab' && tabName !== 'vocab') {
+      stopArenaTimers();
+      ui.vocab.game = null;
+    }
     ui.tab = tabName;
     document.querySelectorAll('.tab-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === tabName);
@@ -295,16 +364,16 @@
       <section class="card card-accent">
         <div class="section-head">
           <div>
-            <h2 class="section-title">Привіт, Ігоре! Сьогоднішня ціль</h2>
-            <div class="muted">${todayMin} з ${goalMin} хв активної практики</div>
+            <h2 class="section-title">Привіт, Ігоре! Ціль на сьогодні</h2>
+            <div class="muted">${todayMin} з ${goalMin} хв · +${state.todayXp || 0} XP</div>
           </div>
           <span class="badge badge-turq">${pct}%</span>
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
         <div class="stats-grid-3">
           <div class="stat-box">
-            <div class="stat-val">${state.todayPhrases || 0}</div>
-            <div class="stat-lbl">Фраз сьогодні</div>
+            <div class="stat-val">${state.xp || 0}</div>
+            <div class="stat-lbl">Всього XP</div>
           </div>
           <div class="stat-box">
             <div class="stat-val">${completedLessonCount}/10</div>
@@ -312,7 +381,7 @@
           </div>
           <div class="stat-box">
             <div class="stat-val">${dueCount}</div>
-            <div class="stat-lbl">Слів на повтор</div>
+            <div class="stat-lbl">Слів у грі</div>
           </div>
         </div>
       </section>
@@ -320,48 +389,46 @@
       <section class="card">
         <div class="section-head">
           <h3 class="section-title">Швидкий старт</h3>
-          <span class="badge badge-amber">Рекомендовано</span>
+          <span class="badge badge-amber">Зараз</span>
         </div>
         <div class="muted" style="margin-bottom:10px">
-          Наступний крок: <strong>Урок ${nextLesson.num}. ${esc(nextLesson.title)}</strong>
+          Наступний урок: <strong>${nextLesson.num}. ${esc(nextLesson.title)}</strong>
         </div>
         <div class="btn-row">
-          <button class="btn btn-primary" style="flex:1" id="btn-today-lesson" data-lesson-id="${esc(nextLesson.id)}">
-            🧱 Відкрити урок ${nextLesson.num}
-          </button>
-          <button class="btn" id="btn-today-lego">⚡ LEGO-схема</button>
+          <button class="btn btn-primary" style="flex:1" id="btn-today-vocab">▶ Грати в слова (${dueCount})</button>
+          <button class="btn" id="btn-today-lesson" data-lesson-id="${esc(nextLesson.id)}">Урок ${nextLesson.num}</button>
         </div>
         <div class="btn-row" style="margin-top:8px">
-          <button class="btn" style="flex:1" id="btn-today-dialogue">💬 Діалог Аланія</button>
-          <button class="btn" style="flex:1" id="btn-today-vocab">🗂️ Слова (${dueCount})</button>
+          <button class="btn btn-sm" style="flex:1" id="btn-today-lego">LEGO-схема</button>
+          <button class="btn btn-sm" style="flex:1" id="btn-today-dialogue">Діалог Аланія</button>
         </div>
       </section>
 
       <section class="card">
         <div class="section-head">
-          <h3 class="section-title">Безкоштовний AI-співрозмовник</h3>
+          <h3 class="section-title">AI-співрозмовник (Google AI Studio)</h3>
           <span class="badge ${!hasKey ? 'badge-amber' : state.aiVerified ? 'badge-emerald' : 'badge-amber'}">${!hasKey ? 'Не підключено' : state.aiVerified ? 'Підключено' : 'Не перевірено'}</span>
         </div>
         <p class="muted" style="margin:0 0 10px">
           ${
             !hasKey
-              ? 'Додай безкоштовний ключ з Google AI Studio за 1 хвилину, щоб тренувати живе мовлення голосом. Уроки, LEGO, словник і демо-діалоги вже працюють офлайн!'
+              ? 'Додай безкоштовний ключ з Google AI Studio, щоб говорити голосом. Усі ігри слів, уроки, LEGO та демо-діалоги вже працюють без нього.'
               : state.aiVerified
-                ? `Активна модель <code>${esc(state.aiModel)}</code> (Google AI Studio Free Tier). Можеш говорити голосом у вкладках «Діалоги» та «Тренажер».`
-                : 'Ключ збережено, але з’єднання ще не підтверджено. Натисни нижче й перевір ключ.'
+                ? `Модель <code>${esc(state.aiModel)}</code> активна і готова до голосових діалогів.`
+                : 'Ключ збережено, але з’єднання ще не підтверджено.'
           }
         </p>
         <button class="btn ${hasKey && state.aiVerified ? 'btn-ghost' : 'btn-amber'} btn-block" id="btn-today-ai-setup">
-          ${!hasKey ? '🔑 Підключити безкоштовний Google AI Studio' : state.aiVerified ? '⚙️ Керувати ключем та голосом TTS' : '🔑 Перевірити ключ Google AI Studio'}
+          ${!hasKey ? 'Підключити безкоштовний ключ' : state.aiVerified ? 'Керувати ключем і голосом' : 'Перевірити ключ'}
         </button>
       </section>
 
       <section class="card">
         <div class="section-head">
-          <h3 class="section-title">Місії виживання в Аланії</h3>
+          <h3 class="section-title">Місії в Аланії</h3>
           <span class="badge badge-emerald">${completedMissionsCount}/${Data.MISSIONS.length}</span>
         </div>
-        <p class="muted" style="margin:0 0 10px">Відмічай те, що реально сказав або зробив у житті в Аланії:</p>
+        <p class="muted" style="margin:0 0 10px">Відмічай, що вже застосував у реальному житті:</p>
         ${Data.MISSIONS.map((m) => {
           const isDone = Boolean(state.completedMissions[m.id]);
           return `
@@ -390,9 +457,9 @@
         <div class="section-head">
           <div>
             <h2 class="section-title">LEGO-конструктор Петрова</h2>
-            <div class="muted">Збирай будь-яке речення й бач гармонію голосних</div>
+            <div class="muted">Обери дієслово, особу й час — бач логіку афіксів</div>
           </div>
-          <button class="btn btn-sm" id="btn-lego-random">🎲 Випадково</button>
+          <button class="btn btn-sm" id="btn-lego-random">Випадково</button>
         </div>
 
         <label class="muted" style="display:block;margin-bottom:4px">1. Дієслово:</label>
@@ -457,15 +524,15 @@
           <div class="rule-box">${esc(conj.ruleUk)}</div>
 
           <div class="btn-row" style="margin-top:10px">
-            <button class="btn btn-primary btn-sm" style="flex:1" id="btn-lego-speak" data-text="${esc(conj.fullPhrase)}">🔊 Озвучити</button>
-            <button class="btn btn-sm" id="btn-lego-slow" data-text="${esc(conj.fullPhrase)}">🐢 0.75×</button>
+            <button class="btn btn-primary btn-sm" style="flex:1" id="btn-lego-speak" data-text="${esc(conj.fullPhrase)}">Озвучити</button>
+            <button class="btn btn-sm" id="btn-lego-slow" data-text="${esc(conj.fullPhrase)}">Повільно 0.75×</button>
           </div>
         </div>
 
-        <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:8px">
+        <div style="border-top:1px solid var(--border);padding-top:12px;margin-top:8px">
           <div class="section-head" style="margin-bottom:6px">
-            <span style="font-size:13.5px;font-weight:800">📍 Міні-конструктор: Де? Куди? Звідки?</span>
-            <button class="btn btn-sm" id="btn-spatial-speak" data-text="${esc(spatialRes.text)}">🔊 ${esc(spatialRes.text)}</button>
+            <span style="font-size:13.5px;font-weight:700">Відмінки: Де? Куди? Звідки?</span>
+            <button class="btn btn-sm" id="btn-spatial-speak" data-text="${esc(spatialRes.text)}">${SVG_VOL_SM} ${esc(spatialRes.text)}</button>
           </div>
           <div class="chip-row" style="margin-bottom:6px">
             ${Data.SPATIAL_NOUNS.map(
@@ -473,7 +540,7 @@
                 `<button type="button" class="chip ${i === ui.lego.spatialIdx ? 'active' : ''}" data-spatial-idx="${i}">${esc(n.tr)}</button>`
             ).join('')}
           </div>
-          <div class="chip-row" style="margin-bottom:6px">
+          <div class="chip-row" style="margin-bottom:8px">
             ${[
               ['loc', 'Де? (-da/-ta)'],
               ['dat', 'Куди? (-a/-e)'],
@@ -500,7 +567,7 @@
             <div class="lesson-card ${done ? 'done' : ''}" data-open-lesson="${esc(l.id)}">
               <div class="lesson-num">${done ? '✓' : l.num}</div>
               <div style="flex:1;min-width:0">
-                <div style="font-size:14.5px;font-weight:800">${esc(l.title)}</div>
+                <div style="font-size:14.5px;font-weight:700">${esc(l.title)}</div>
                 <div class="muted" style="font-size:12.5px">${esc(l.subtitle)}</div>
               </div>
               <span class="badge">${esc(l.badge)}</span>
@@ -511,16 +578,30 @@
     `;
   }
 
+  function ensureLessonTypePuzzle(lr, drill) {
+    const key = `${lr.lesson.id}_${lr.drillIdx}`;
+    if (lr.typePuzzleKey !== key && drill.type === 'type') {
+      lr.typePuzzleKey = key;
+      lr.typePuzzle = Game.buildSentencePuzzle(drill.expected, getAllVocab());
+      lr.typeAssembledIdx = [];
+      lr.typeUseBlocks = true;
+    }
+  }
+
   function openLesson(lessonId) {
     const lesson = Data.LESSONS.find((l) => l.id === lessonId);
     if (!lesson) return;
     ui.lessonRunner = {
       lesson,
-      stage: 'theory', // 'theory' | 'drill' | 'done'
+      stage: 'theory',
       drillIdx: 0,
       selectedOption: null,
       assembledBlocks: [],
       typedInput: '',
+      typeUseBlocks: true,
+      typePuzzleKey: '',
+      typePuzzle: null,
+      typeAssembledIdx: [],
       checked: false,
       isCorrect: false,
       score: 0,
@@ -557,7 +638,7 @@
         <h2 style="margin:6px 0 4px;font-size:20px">${esc(l.title)}</h2>
         <p class="muted" style="margin:0 0 12px">${esc(l.subtitle)}</p>
 
-        <div class="card" style="margin-bottom:12px">
+        <div class="card" style="margin-bottom:14px">
           <div style="font-size:14.5px;line-height:1.55">${esc(l.summaryUk)}</div>
           <table class="lesson-table">
             ${l.table
@@ -576,7 +657,7 @@
 
         <div class="btn-row">
           <button class="btn btn-primary btn-block" id="btn-lr-start-drill">▶ Почати практику (${l.drills.length} вправ)</button>
-          <button class="btn btn-block" id="btn-lr-try-lego">🧱 Покрутити в LEGO-конструкторі</button>
+          <button class="btn btn-block" id="btn-lr-try-lego">Покрутити в LEGO-конструкторі</button>
         </div>
       `;
       return;
@@ -588,20 +669,19 @@
           <div style="font-size:44px;margin-bottom:6px">🏆</div>
           <h2 style="margin:0 0 6px">Урок ${l.num} пройдено!</h2>
           <p class="muted" style="margin:0 0 14px">
-            Твій результат: <strong>${lr.score} з ${l.drills.length}</strong> правильних відповідей.
+            Твій результат: <strong>${lr.score} з ${l.drills.length}</strong> (+25 XP)
           </p>
           <div class="btn-row">
             <button class="btn btn-primary btn-block" id="btn-lr-go-dialogue" data-scenario="${esc(l.scenarioId)}">
-              💬 Закріпити в AI-діалозі
+              Закріпити в AI-діалозі
             </button>
-            <button class="btn btn-block" id="btn-lr-finish">✓ Повернутися до уроків</button>
+            <button class="btn btn-block" id="btn-lr-finish">Повернутися до уроків</button>
           </div>
         </div>
       `;
       return;
     }
 
-    // Drill stage
     const d = l.drills[lr.drillIdx];
     const pct = Math.round(((lr.drillIdx + (lr.checked ? 1 : 0)) / l.drills.length) * 100);
 
@@ -609,7 +689,7 @@
     if (d.type === 'choice') {
       bodyHtml = d.options
         .map((opt) => {
-          let cls = 'option-btn';
+          let cls = 'quiz-opt';
           if (lr.checked) {
             if (opt === d.correct) cls += ' correct';
             else if (opt === lr.selectedOption) cls += ' wrong';
@@ -620,9 +700,8 @@
         })
         .join('');
     } else if (d.type === 'blocks') {
-      const available = d.blocks.filter((_, idx) => !lr.assembledBlocks.includes(idx));
       bodyHtml = `
-        <div class="muted" style="margin-bottom:6px">Твоє речення (натисни на слово, щоб прибрати):</div>
+        <div class="muted" style="margin-bottom:6px">Збери фразу (натисни на слово, щоб прибрати):</div>
         <div class="assembly-zone">
           ${
             lr.assembledBlocks.length
@@ -632,7 +711,7 @@
                       `<button type="button" class="word-token placed" data-lr-remove-pos="${pos}">${esc(d.blocks[bIdx])}</button>`
                   )
                   .join('')
-              : '<span class="muted">Натискай блоки нижче по порядку…</span>'
+              : '<span class="muted">Натискай слова нижче по порядку…</span>'
           }
         </div>
         <div class="chip-row" style="margin-bottom:10px">
@@ -644,13 +723,53 @@
             )
             .join('')}
         </div>
-        ${available.length === d.blocks.length ? '' : ''}
       `;
     } else {
-      bodyHtml = `
-        <input id="lr-type-input" class="text-input" type="text" placeholder="Введи фразу турецькою…" value="${esc(lr.typedInput)}" ${lr.checked ? 'disabled' : ''}>
-        ${renderTurkishKeyboard('lr-type-input')}
+      ensureLessonTypePuzzle(lr, d);
+      const hintHtml = renderPhraseHintStrip(d.expected);
+      const toggleHtml = `
+        <div class="segmented" style="margin-bottom:10px">
+          <button type="button" class="seg-btn ${lr.typeUseBlocks ? 'active' : ''}" data-lr-type-mode="blocks">🧩 Зібрати з блоків</button>
+          <button type="button" class="seg-btn ${!lr.typeUseBlocks ? 'active' : ''}" data-lr-type-mode="text">⌨️ Написати самому</button>
+        </div>
       `;
+
+      if (lr.typeUseBlocks && lr.typePuzzle) {
+        bodyHtml = `
+          ${toggleHtml}
+          ${hintHtml}
+          <div class="assembly-zone">
+            ${
+              lr.typeAssembledIdx.length
+                ? lr.typeAssembledIdx
+                    .map(
+                      (bIdx, pos) =>
+                        `<button type="button" class="word-token placed" data-lr-tremove="${pos}" ${lr.checked ? 'disabled' : ''}>${esc(lr.typePuzzle.bankTokens[bIdx].text)}</button>`
+                    )
+                    .join('')
+                : '<span class="muted">Збери речення зі слів нижче…</span>'
+            }
+          </div>
+          <div class="chip-row" style="margin-bottom:10px">
+            ${lr.typePuzzle.bankTokens
+              .map((tok, idx) =>
+                lr.typeAssembledIdx.includes(idx)
+                  ? ''
+                  : `<button type="button" class="word-token" data-lr-tadd="${idx}" ${lr.checked ? 'disabled' : ''}>${esc(tok.text)}</button>`
+              )
+              .join('')}
+          </div>
+          ${!lr.checked ? `<button type="button" class="btn btn-sm btn-ghost" id="btn-lr-hint-word">💡 Підказати наступне слово</button>` : ''}
+        `;
+      } else {
+        bodyHtml = `
+          ${toggleHtml}
+          ${hintHtml}
+          <input id="lr-type-input" class="text-input" type="text" placeholder="Введи фразу турецькою…" value="${esc(lr.typedInput)}" ${lr.checked ? 'disabled' : ''}>
+          ${renderTurkishKeyboard('lr-type-input')}
+          ${!lr.checked ? `<button type="button" class="btn btn-sm btn-ghost" id="btn-lr-hint-word" style="margin-top:4px">💡 Підказати слово</button>` : ''}
+        `;
+      }
     }
 
     const correctDisplay =
@@ -679,7 +798,7 @@
             Еталон: <strong>${esc(correctDisplay)}</strong><br>
             <span style="opacity:0.95">${esc(d.explainUk)}</span>
             <div style="margin-top:8px">
-              <button type="button" class="btn btn-sm" id="btn-lr-speak" data-text="${esc(correctDisplay)}">🔊 Послухати</button>
+              <button type="button" class="btn btn-sm" id="btn-lr-speak" data-text="${esc(correctDisplay)}">${SVG_VOL_SM} Послухати</button>
             </div>
           </div>`
             : ''
@@ -727,17 +846,17 @@
         <section class="card card-accent">
           <div class="section-head">
             <div>
-              <h2 class="section-title">Живі діалоги «Вулиці Аланії»</h2>
-              <div class="muted">Обери життєву ситуацію та говори вголос або пиши</div>
+              <h2 class="section-title">Діалоги «Вулиці Аланії»</h2>
+              <div class="muted">Обери ситуацію та практикуйся голосом або текстом</div>
             </div>
             <span class="badge ${!hasKey ? 'badge-amber' : state.aiVerified ? 'badge-emerald' : 'badge-amber'}">${!hasKey ? 'Демо-режим' : state.aiVerified ? 'Gemini AI' : 'Не перевірено'}</span>
           </div>
           ${
             !hasKey
-              ? `<button class="btn btn-amber btn-sm btn-block" id="btn-dlg-connect-key">🔑 Підключити безкоштовний AI-ключ (або спробувати демо нижче)</button>`
+              ? `<button class="btn btn-amber btn-sm btn-block" id="btn-dlg-connect-key">Підключити безкоштовний AI-ключ (або спробуй демо)</button>`
               : state.aiVerified
-                ? `<div class="muted">Модель <code>${esc(state.aiModel)}</code> готова слухати твій голос і м’яко підправляти граматику.</div>`
-                : `<button class="btn btn-amber btn-sm btn-block" id="btn-dlg-connect-key">⚠️ Ключ збережено, але ще не перевірено — натисни для тесту</button>`
+                ? `<div class="muted">Модель <code>${esc(state.aiModel)}</code> готова слухати твій голос і підправляти граматику.</div>`
+                : `<button class="btn btn-amber btn-sm btn-block" id="btn-dlg-connect-key">Ключ збережено, але не перевірено — натисни для тесту</button>`
           }
         </section>
 
@@ -749,7 +868,7 @@
                 <span class="scenario-ico">${s.icon}</span>
                 <span class="badge">${esc(s.level)}</span>
               </div>
-              <div style="font-size:14.5px;font-weight:800">${esc(s.title)}</div>
+              <div style="font-size:14.5px;font-weight:700">${esc(s.title)}</div>
               <div class="muted" style="font-size:12px">${esc(s.trTitle)}</div>
             </div>`
           ).join('')}
@@ -758,22 +877,20 @@
     }
 
     const sc = Data.SCENARIOS.find((s) => s.id === ui.dialogue.activeScenarioId) || Data.SCENARIOS[0];
-    const hintList = ui.dialogue.lastHint
-      ? [ui.dialogue.lastHint]
-      : sc.starterHints;
+    const hintList = ui.dialogue.lastHint ? [ui.dialogue.lastHint] : sc.starterHints;
 
     return `
       <div class="section-head" style="margin-bottom:4px">
         <button class="btn btn-sm" id="btn-dlg-back">← Сценарії</button>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-sm" id="btn-dlg-speed">${state.dialogueSpeed < 1 ? '🐢 0.75×' : '⚡ 1.0×'}</button>
-          <button class="btn btn-sm" id="btn-dlg-reset">🔄</button>
+          <button class="btn btn-sm" id="btn-dlg-speed">${state.dialogueSpeed < 1 ? '0.75×' : '1.0×'}</button>
+          <button class="btn btn-sm" id="btn-dlg-reset">Спочатку</button>
         </div>
       </div>
 
-      <section class="card" style="padding:10px 12px">
-        <div style="font-size:14.5px;font-weight:800">${sc.icon} ${esc(sc.title)} <span class="badge">${hasKey ? 'AI Live' : 'Демо'}</span></div>
-        <div class="muted" style="font-size:12.5px">🎯 ${esc(sc.goalUk)}</div>
+      <section class="card" style="padding:12px">
+        <div style="font-size:14.5px;font-weight:700">${sc.icon} ${esc(sc.title)} <span class="badge">${hasKey ? 'AI Live' : 'Демо'}</span></div>
+        <div class="muted" style="font-size:12.5px">${esc(sc.goalUk)}</div>
       </section>
 
       <div class="chat-box">
@@ -791,8 +908,8 @@
               <div class="msg msg-ai">
                 <div class="msg-tr">${esc(m.textTr)}</div>
                 <div class="btn-row" style="margin-top:8px">
-                  <button type="button" class="btn btn-sm" data-speak-msg="${esc(m.textTr)}">🔊 Слухати</button>
-                  <button type="button" class="btn btn-sm" data-toggle-tr="${esc(m.id)}">🇺🇦 ${trOpen ? 'Сховати' : 'Переклад'}</button>
+                  <button type="button" class="btn btn-sm" data-speak-msg="${esc(m.textTr)}">${SVG_VOL_SM} Слухати</button>
+                  <button type="button" class="btn btn-sm" data-toggle-tr="${esc(m.id)}">${trOpen ? 'Сховати переклад' : 'Переклад'}</button>
                 </div>
                 ${trOpen ? `<div class="msg-uk">${esc(m.textUk)}</div>` : ''}
                 ${
@@ -800,7 +917,7 @@
                     ? `
                   <div class="msg-correction">
                     ${m.correctionUk ? `<div>💡 <strong>Розбір:</strong> ${esc(m.correctionUk)}</div>` : ''}
-                    ${m.betterTr ? `<div style="margin-top:4px">✨ Краще сказати: <strong>«${esc(m.betterTr)}»</strong></div>` : ''}
+                    ${m.betterTr ? `<div style="margin-top:4px">✨ Краще: <strong>«${esc(m.betterTr)}»</strong></div>` : ''}
                   </div>`
                     : ''
                 }
@@ -821,12 +938,12 @@
             `;
           })
           .join('')}
-        ${ui.dialogue.sending ? `<div class="msg msg-ai"><span class="muted">⏳ Співрозмовник слухає й готує відповідь…</span></div>` : ''}
+        ${ui.dialogue.sending ? `<div class="msg msg-ai"><span class="muted">Співрозмовник готує відповідь…</span></div>` : ''}
       </div>
 
       <section class="card" style="padding:10px 12px">
         <button type="button" class="btn btn-sm btn-ghost btn-block" id="btn-dlg-toggle-hints" style="justify-content:space-between">
-          <span>💡 Підказка, що можна відповісти</span>
+          <span>Підказка, що можна відповісти</span>
           <span>${ui.dialogue.showHints ? '▲' : '▼'}</span>
         </button>
         ${
@@ -836,12 +953,12 @@
             ${hintList
               .map(
                 (h) => `
-              <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:8px 10px">
+              <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:9px 11px">
                 <div style="font-weight:700;font-size:13.5px">${esc(h.tr)}</div>
                 <div class="muted" style="font-size:12px">${esc(h.uk)}</div>
                 <div class="btn-row" style="margin-top:6px">
                   <button type="button" class="btn btn-sm" data-use-hint="${esc(h.tr)}">Вставити</button>
-                  <button type="button" class="btn btn-sm" data-speak-msg="${esc(h.tr)}">🔊</button>
+                  <button type="button" class="btn btn-sm" data-speak-msg="${esc(h.tr)}">${SVG_VOL_SM}</button>
                 </div>
               </div>`
               )
@@ -876,7 +993,6 @@
     render();
 
     if (!hasKey) {
-      // Offline scripted fallback
       const shownText = cleanText || '🎙️ (Голосова фраза без AI-ключа)';
       ui.dialogue.history.push({ id: 'u_' + Date.now(), role: 'user', textTr: shownText });
 
@@ -890,13 +1006,13 @@
           textTr: turn.reply_tr,
           textUk: turn.reply_uk,
           correctionUk:
-            'Демо-режим офлайн: щоб AI слухав твій голос і розбирав помилки, встав безкоштовний ключ Google AI Studio в ⚙️.',
+            'Демо-режим офлайн: щоб AI слухав голос і розбирав помилки, додай безкоштовний ключ у ⚙️.',
           betterTr: '',
           newWords: [],
         });
         ui.dialogue.lastHint = { tr: turn.hint_tr, uk: turn.hint_uk };
         ui.dialogue.sending = false;
-        bumpActivity(30, 1);
+        bumpActivity(30, 1, 10);
         render();
         speakTr(turn.reply_tr, state.dialogueSpeed);
       }, 350);
@@ -933,7 +1049,7 @@
         state.aiVerified = true;
       }
       Audio.playUiTone('ok');
-      bumpActivity(40, 1);
+      bumpActivity(40, 1, 15);
       ui.dialogue.sending = false;
       render();
       speakTr(res.reply_tr, state.dialogueSpeed);
@@ -984,6 +1100,15 @@
     return Data.SPEAKING_DRILLS.filter((d) => d.level === ui.drill.level);
   }
 
+  function ensureDrillSentencePuzzle(curDrill) {
+    const key = `${ui.drill.mode}_${curDrill.id}`;
+    if (ui.drill.puzzleKey !== key) {
+      ui.drill.puzzleKey = key;
+      ui.drill.sentencePuzzle = Game.buildSentencePuzzle(curDrill.tr, getAllVocab());
+      ui.drill.assembledIdx = [];
+    }
+  }
+
   function renderDrill() {
     if (!ui.drill.spellPool.length) {
       ui.drill.spellPool = buildSpellPool();
@@ -991,88 +1116,132 @@
 
     const drills = getFilteredDrills();
     const curDrill = drills[ui.drill.idx % drills.length] || Data.SPEAKING_DRILLS[0];
+    if (ui.drill.mode !== 'spell') {
+      ensureDrillSentencePuzzle(curDrill);
+    }
 
-    return `
-      <div class="chip-row">
+    const modeTabs = `
+      <div class="segmented">
         ${[
-          ['translate', '🗣️ Переклад вголос'],
-          ['listen', '👂 На слух'],
-          ['spell', '✍️ Правопис літер'],
+          ['translate', 'Переклад'],
+          ['listen', 'На слух'],
+          ['spell', 'Правопис'],
         ]
           .map(
             ([k, lbl]) =>
-              `<button type="button" class="chip ${ui.drill.mode === k ? 'active' : ''}" data-drill-mode="${k}">${lbl}</button>`
+              `<button type="button" class="seg-btn ${ui.drill.mode === k ? 'active' : ''}" data-drill-mode="${k}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+    `;
+
+    if (ui.drill.mode === 'spell') {
+      return `${modeTabs}${renderSpellDrill()}`;
+    }
+
+    const toggleInputMode = `
+      <div class="segmented" style="margin:10px 0">
+        <button type="button" class="seg-btn ${ui.drill.useBlocks ? 'active' : ''}" data-drill-input-mode="blocks">🧩 Зібрати з блоків</button>
+        <button type="button" class="seg-btn ${!ui.drill.useBlocks ? 'active' : ''}" data-drill-input-mode="text">⌨️ Написати самому</button>
+      </div>
+    `;
+
+    const builderOrInput = ui.drill.useBlocks
+      ? `
+        <div class="assembly-zone">
+          ${
+            ui.drill.assembledIdx.length
+              ? ui.drill.assembledIdx
+                  .map(
+                    (bIdx, pos) =>
+                      `<button type="button" class="word-token placed" data-drill-tremove="${pos}">${esc(ui.drill.sentencePuzzle.bankTokens[bIdx].text)}</button>`
+                  )
+                  .join('')
+              : '<span class="muted">Збери фразу зі слів нижче…</span>'
+          }
+        </div>
+        <div class="chip-row" style="margin-bottom:10px">
+          ${ui.drill.sentencePuzzle.bankTokens
+            .map((tok, idx) =>
+              ui.drill.assembledIdx.includes(idx)
+                ? ''
+                : `<button type="button" class="word-token" data-drill-tadd="${idx}">${esc(tok.text)}</button>`
+            )
+            .join('')}
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-drill-hint-word" style="margin-bottom:6px">💡 Підказати слово</button>
+      `
+      : `
+        <input id="drill-text-input" class="text-input" type="text" placeholder="Введи фразу турецькою…" value="${esc(ui.drill.input)}">
+        ${renderTurkishKeyboard('drill-text-input')}
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-drill-hint-word" style="margin-top:4px;margin-bottom:4px">💡 Підказати слово</button>
+      `;
+
+    return `
+      ${modeTabs}
+
+      <div class="chip-row">
+        ${['Усі', 'A0 Старт', 'A1 Аланія', 'A1+ Впевнений']
+          .map(
+            (lv) =>
+              `<button type="button" class="chip amber ${ui.drill.level === lv ? 'active' : ''}" data-drill-level="${esc(lv)}">${esc(lv)}</button>`
           )
           .join('')}
       </div>
 
-      ${
-        ui.drill.mode === 'spell'
-          ? renderSpellDrill()
-          : `
-        <div class="chip-row">
-          ${['Усі', 'A0 Старт', 'A1 Аланія', 'A1+ Впевнений']
-            .map(
-              (lv) =>
-                `<button type="button" class="chip amber ${ui.drill.level === lv ? 'active' : ''}" data-drill-level="${esc(lv)}">${esc(lv)}</button>`
-            )
-            .join('')}
+      <section class="card card-accent">
+        <div class="section-head">
+          <span class="badge badge-turq">${esc(curDrill.level)}</span>
+          <span class="muted">Фраза ${(ui.drill.idx % drills.length) + 1} з ${drills.length}</span>
         </div>
 
-        <section class="card card-accent">
-          <div class="section-head">
-            <span class="badge badge-turq">${esc(curDrill.level)}</span>
-            <span class="muted">Фраза ${(ui.drill.idx % drills.length) + 1} з ${drills.length}</span>
+        ${
+          ui.drill.mode === 'translate'
+            ? `
+          <div class="muted">Скажи або збери турецькою:</div>
+          <h2 style="margin:6px 0 12px;font-size:20px">${esc(curDrill.uk)}</h2>
+          <button type="button" class="mic-btn ${ui.drill.recording ? 'recording' : ''}" id="btn-drill-mic" style="margin-bottom:10px">
+            ${ui.drill.recording ? '⏹️ Зупинити і перевірити голос' : '🎙️ Проговорити турецькою'}
+          </button>`
+            : `
+          <div class="muted">Послухай фразу й збери те, що почув:</div>
+          <div class="btn-row" style="margin:10px 0">
+            <button type="button" class="btn btn-primary" style="flex:1" id="btn-drill-listen-1x" data-text="${esc(curDrill.tr)}">${SVG_VOL_SM} Слухати (1.0×)</button>
+            <button type="button" class="btn" id="btn-drill-listen-slow" data-text="${esc(curDrill.tr)}">0.75×</button>
           </div>
-
           ${
-            ui.drill.mode === 'translate'
-              ? `
-            <div class="muted">Скажи або напиши турецькою:</div>
-            <h2 style="margin:6px 0 12px;font-size:20px">${esc(curDrill.uk)}</h2>
-            <button type="button" class="mic-btn ${ui.drill.recording ? 'recording' : ''}" id="btn-drill-mic" style="margin-bottom:8px">
-              ${ui.drill.recording ? '⏹️ Зупинити і перевірити голос' : '🎙️ Проговорити турецькою'}
-            </button>`
-              : `
-            <div class="muted">Послухай фразу й напиши, що почув (або перевір себе):</div>
-            <div class="btn-row" style="margin:10px 0">
-              <button type="button" class="btn btn-primary" style="flex:1" id="btn-drill-listen-1x" data-text="${esc(curDrill.tr)}">🔊 Слухати (1.0×)</button>
-              <button type="button" class="btn" id="btn-drill-listen-slow" data-text="${esc(curDrill.tr)}">🐢 0.75×</button>
+            ui.drill.listenRevealed
+              ? `<div class="rule-box" style="margin-bottom:10px"><strong>${esc(curDrill.tr)}</strong><br><span class="muted">${esc(curDrill.uk)}</span></div>`
+              : `<button type="button" class="btn btn-sm btn-ghost" id="btn-drill-reveal" style="margin-bottom:8px">Показати текст</button>`
+          }`
+        }
+
+        ${ui.drill.mode === 'translate' ? renderPhraseHintStrip(curDrill.tr) : ''}
+        ${toggleInputMode}
+        ${builderOrInput}
+
+        <div class="btn-row" style="margin-top:8px">
+          <button type="button" class="btn btn-primary" style="flex:1" id="btn-drill-check">Перевірити</button>
+          <button type="button" class="btn" id="btn-drill-play-ans" data-text="${esc(curDrill.tr)}">${SVG_VOL_SM} Зразок</button>
+          <button type="button" class="btn" id="btn-drill-next">Далі →</button>
+        </div>
+
+        ${
+          ui.drill.verdict
+            ? `
+          <div class="verdict-box ${ui.drill.verdict.boxClass}">
+            <div><strong>${esc(ui.drill.verdict.title)}</strong></div>
+            ${ui.drill.verdict.transcript ? `<div style="margin-top:4px">Розпізнано: <em>«${esc(ui.drill.verdict.transcript)}»</em></div>` : ''}
+            <div style="margin-top:4px">${esc(ui.drill.verdict.message)}</div>
+            <div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);font-size:12.5px">
+              Еталон: <strong>${esc(curDrill.tr)}</strong><br>
+              Дослівно: ${esc(curDrill.literalUk)}<br>
+              Граматика: ${esc(curDrill.grammarNoteUk)}
             </div>
-            ${
-              ui.drill.listenRevealed
-                ? `<div class="rule-box" style="margin-bottom:10px"><strong>${esc(curDrill.tr)}</strong><br><span class="muted">${esc(curDrill.uk)}</span></div>`
-                : `<button type="button" class="btn btn-sm btn-ghost" id="btn-drill-reveal" style="margin-bottom:8px">👁️ Показати підказку</button>`
-            }`
-          }
-
-          <input id="drill-text-input" class="text-input" type="text" placeholder="Введи фразу турецькою…" value="${esc(ui.drill.input)}">
-          ${renderTurkishKeyboard('drill-text-input')}
-
-          <div class="btn-row" style="margin-top:8px">
-            <button type="button" class="btn btn-primary" style="flex:1" id="btn-drill-check">Перевірити</button>
-            <button type="button" class="btn" id="btn-drill-play-ans" data-text="${esc(curDrill.tr)}">🔊 Зразок</button>
-            <button type="button" class="btn" id="btn-drill-next">Далі →</button>
-          </div>
-
-          ${
-            ui.drill.verdict
-              ? `
-            <div class="verdict-box ${ui.drill.verdict.boxClass}">
-              <div><strong>${esc(ui.drill.verdict.title)}</strong></div>
-              ${ui.drill.verdict.transcript ? `<div style="margin-top:4px">Розпізнано: <em>«${esc(ui.drill.verdict.transcript)}»</em></div>` : ''}
-              <div style="margin-top:4px">${esc(ui.drill.verdict.message)}</div>
-              <div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.14);font-size:12.5px">
-                Еталон: <strong>${esc(curDrill.tr)}</strong><br>
-                Дослівно: ${esc(curDrill.literalUk)}<br>
-                Граматика: ${esc(curDrill.grammarNoteUk)}
-              </div>
-            </div>`
-              : ''
-          }
-        </section>
-      `
-      }
+          </div>`
+            : ''
+        }
+      </section>
     `;
   }
 
@@ -1086,13 +1255,13 @@
         </div>
         <div class="muted" style="margin-bottom:6px">Обери правильну турецьку літеру:</div>
         <div style="font-size:30px;font-weight:800;letter-spacing:1px;margin:8px 0">${esc(item.masked)}</div>
-        <div style="font-size:15px;color:#99F6E4;font-weight:700;margin-bottom:14px">${esc(item.uk)}</div>
+        <div style="font-size:15px;color:var(--turq);font-weight:700;margin-bottom:14px">${esc(item.uk)}</div>
 
         <div class="btn-row" style="justify-content:center">
           ${item.choices
             .map(
               (c) =>
-                `<button type="button" class="btn" style="min-width:86px;font-size:20px" data-spell-pick="${esc(c)}">${esc(c)}</button>`
+                `<button type="button" class="btn" style="min-width:92px;font-size:20px" data-spell-pick="${esc(c)}">${esc(c)}</button>`
             )
             .join('')}
         </div>
@@ -1104,7 +1273,7 @@
             <strong>${ui.drill.spellVerdict.ok ? '✓ Правильно!' : '✗ Не зовсім'}</strong> —
             слово пишеться <strong>${esc(item.word)}</strong>.
             <div class="btn-row" style="margin-top:8px">
-              <button type="button" class="btn btn-sm" data-speak-msg="${esc(item.word)}">🔊 Послухати</button>
+              <button type="button" class="btn btn-sm" data-speak-msg="${esc(item.word)}">${SVG_VOL_SM} Послухати</button>
               <button type="button" class="btn btn-primary btn-sm" id="btn-spell-next">Наступне слово →</button>
             </div>
           </div>`
@@ -1114,49 +1283,387 @@
     `;
   }
 
-  // ===================== TAB 5: СЛОВНИК =====================
-  function renderVocab() {
+  // ===================== TAB 5: СЛОВА (ІГРОВА АРЕНА DUOLINGO) =====================
+  function getScopedVocabPool() {
     const all = getAllVocab();
-    const due = getDueVocab();
+    if (ui.vocab.category === 'Усі') return all;
+    const filtered = all.filter((w) => w.cat === ui.vocab.category);
+    return filtered.length ? filtered : all;
+  }
 
-    if (ui.vocab.reviewActive) {
-      const item = ui.vocab.reviewQueue[ui.vocab.reviewIdx];
-      if (!item) {
-        ui.vocab.reviewActive = false;
-        return renderVocab();
+  function updateSrsFromGame(wordId, isCorrect) {
+    if (!wordId) return;
+    const curBox = state.srs[wordId]?.box || 1;
+    const nextBox = isCorrect ? Math.min(5, curBox + 1) : 1;
+    const days = LEITNER_DAYS[nextBox] || 1;
+    const nextReview = isCorrect
+      ? Date.now() + days * 24 * 60 * 60 * 1000
+      : Date.now() + 60 * 1000;
+    state.srs[wordId] = { box: nextBox, nextReview };
+  }
+
+  function nextBlitzStep() {
+    const all = getAllVocab();
+    const pool = getScopedVocabPool();
+    const w = pool[Math.floor(Math.random() * pool.length)];
+    const modes = ['tr_to_uk', 'uk_to_tr', 'listen_to_uk'];
+    const mode = modes[Math.floor(Math.random() * modes.length)];
+    return Game.buildQuizQuestion(w, all, mode);
+  }
+
+  function initMatchStepState(step) {
+    if (!step || step.kind !== 'match') return;
+    const g = ui.vocab.game;
+    g.matchLeftId = null;
+    g.matchRightId = null;
+    g.matchedIds = [];
+    g.wrongPair = null;
+  }
+
+  function initBuilderStepState() {
+    const g = ui.vocab.game;
+    g.builderPicked = [];
+    g.builderVerdict = null;
+  }
+
+  function startArena(mode) {
+    stopArenaTimers();
+    const all = getAllVocab();
+    const pool = getScopedVocabPool();
+    if (!pool.length) {
+      showToast('У цій категорії ще немає слів');
+      return;
+    }
+
+    let steps = [];
+    if (mode === 'mix') {
+      steps = Game.buildAdaptiveRound(pool, state.srs, all, 10);
+    } else if (mode === 'quiz') {
+      const chosen = Game.shuffle(pool).slice(0, Math.min(10, pool.length));
+      const qModes = ['tr_to_uk', 'uk_to_tr', 'listen_to_uk', 'listen_to_tr'];
+      steps = chosen.map((w, i) => Game.buildQuizQuestion(w, all, qModes[i % qModes.length]));
+    } else if (mode === 'match') {
+      const waves = pool.length >= 10 ? 3 : 2;
+      for (let i = 0; i < waves; i++) {
+        steps.push(Game.buildMatchBoard(pool, Math.min(5, pool.length)));
       }
+    } else if (mode === 'builder') {
+      let singlePool = pool.filter((w) => Game.isSingleBuilderWord(w));
+      if (singlePool.length < 3) {
+        singlePool = all.filter((w) => Game.isSingleBuilderWord(w));
+      }
+      steps = Game.shuffle(singlePool)
+        .slice(0, Math.min(8, singlePool.length))
+        .map((w) => Game.buildLetterPuzzle(w));
+    } else if (mode === 'blitz') {
+      steps = [nextBlitzStep()];
+    }
+
+    const g = {
+      mode,
+      steps,
+      idx: 0,
+      roundXp: 0,
+      combo: 0,
+      bestCombo: 0,
+      correctCount: 0,
+      totalAnswered: 0,
+      retriedIds: new Set(),
+      selectedOptionIdx: null,
+      quizChecked: false,
+      matchLeftId: null,
+      matchRightId: null,
+      matchedIds: [],
+      wrongPair: null,
+      builderPicked: [],
+      builderVerdict: null,
+      timeLeft: mode === 'blitz' ? 60 : 0,
+      newBlitzRecord: false,
+      timerId: null,
+      finished: false,
+    };
+
+    ui.vocab.game = g;
+    const first = g.steps[0];
+    if (first?.kind === 'match') initMatchStepState(first);
+    if (first?.kind === 'builder') initBuilderStepState();
+
+    if (mode === 'blitz') {
+      g.timerId = setInterval(() => {
+        if (!ui.vocab.game || ui.vocab.game.finished) {
+          stopArenaTimers();
+          return;
+        }
+        g.timeLeft -= 1;
+        const txt = document.getElementById('blitz-timer-text');
+        const bar = document.getElementById('blitz-bar-fill');
+        if (txt) txt.textContent = `${Math.max(0, g.timeLeft)}с`;
+        if (bar) bar.style.width = `${Math.max(0, Math.round((g.timeLeft / 60) * 100))}%`;
+
+        if (g.timeLeft <= 0) {
+          finishArena();
+        }
+      }, 1000);
+    }
+
+    render();
+    if (first && first.audioText && (first.isListen || first.mode === 'tr_to_uk')) {
+      speakTr(first.audioText, 1.0);
+    }
+  }
+
+  function finishArena() {
+    stopArenaTimers();
+    const g = ui.vocab.game;
+    if (!g || g.finished) return;
+    g.finished = true;
+    if (g.mode === 'blitz' && g.roundXp > (state.blitzBest || 0)) {
+      state.blitzBest = g.roundXp;
+      g.newBlitzRecord = true;
+      saveState();
+    }
+    Audio.playUiTone('fanfare');
+    render();
+  }
+
+  function advanceArenaStep() {
+    const g = ui.vocab.game;
+    if (!g || g.finished) return;
+
+    if (g.mode === 'blitz') {
+      g.steps.push(nextBlitzStep());
+      g.idx += 1;
+      g.selectedOptionIdx = null;
+      g.quizChecked = false;
+      render();
+      const cur = g.steps[g.idx];
+      if (cur && cur.audioText && (cur.isListen || cur.mode === 'tr_to_uk')) {
+        speakTr(cur.audioText, 1.0);
+      }
+      return;
+    }
+
+    if (g.idx + 1 < g.steps.length) {
+      g.idx += 1;
+      g.selectedOptionIdx = null;
+      g.quizChecked = false;
+      const cur = g.steps[g.idx];
+      if (cur.kind === 'match') initMatchStepState(cur);
+      if (cur.kind === 'builder') initBuilderStepState();
+      render();
+      if (cur && cur.audioText && (cur.isListen || cur.mode === 'tr_to_uk')) {
+        speakTr(cur.audioText, 1.0);
+      }
+    } else {
+      finishArena();
+    }
+  }
+
+  function renderArenaActive() {
+    const g = ui.vocab.game;
+    if (g.finished) {
+      const acc = g.totalAnswered ? Math.round((g.correctCount / g.totalAnswered) * 100) : 100;
       return `
-        <div class="section-head">
-          <button type="button" class="btn btn-sm" id="btn-srs-exit">← До словника</button>
-          <span class="badge badge-turq">Картка ${ui.vocab.reviewIdx + 1} з ${ui.vocab.reviewQueue.length}</span>
-        </div>
-
-        <div class="flashcard" id="flashcard-box">
-          <span class="badge">${esc(item.cat)}</span>
-          <div class="flashcard-tr">${esc(item.tr)}</div>
-          ${
-            ui.vocab.flipped
-              ? `
-            <div class="flashcard-uk">${esc(item.uk)}</div>
-            ${item.exTr ? `<div class="muted" style="font-size:13px">${esc(item.exTr)}<br>${esc(item.exUk || '')}</div>` : ''}
-            `
-              : `<div class="muted">Натисни на картку, щоб побачити переклад</div>`
-          }
-        </div>
-
-        <div class="btn-row" style="margin-top:10px">
-          <button type="button" class="btn btn-sm" style="flex:1" data-speak-msg="${esc(item.tr)}">🔊 Слово</button>
-          ${item.exTr ? `<button type="button" class="btn btn-sm" style="flex:1" data-speak-msg="${esc(item.exTr)}">🔊 Приклад</button>` : ''}
-        </div>
-
-        <div class="btn-row" style="margin-top:10px">
-          <button type="button" class="btn" style="flex:1;border-color:var(--coral)" data-srs-grade="again">Не знаю</button>
-          <button type="button" class="btn" style="flex:1;border-color:var(--amber)" data-srs-grade="hard">Сумніваюсь</button>
-          <button type="button" class="btn btn-primary" style="flex:1" data-srs-grade="good">Знаю ✓</button>
-        </div>
+        <section class="card card-accent" style="text-align:center;padding:26px 16px">
+          <div style="font-size:44px;margin-bottom:6px">${g.newBlitzRecord ? '🏅' : '🔥'}</div>
+          <h2 style="margin:0 0 6px">${g.newBlitzRecord ? 'Новий рекорд Бліцу!' : 'Раунд завершено!'}</h2>
+          <p class="muted" style="margin:0 0 16px">Чудова робота з лексикою</p>
+          <div class="stats-grid-3" style="margin-bottom:18px">
+            <div class="stat-box">
+              <div class="stat-val" style="color:var(--turq)">+${g.roundXp}</div>
+              <div class="stat-lbl">XP за раунд</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-val">${acc}%</div>
+              <div class="stat-lbl">Точність</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-val">×${g.bestCombo}</div>
+              <div class="stat-lbl">Макс. комбо</div>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-block" data-arena-start="${esc(g.mode)}">▶ Грати ще раз</button>
+            <button type="button" class="btn btn-block" id="btn-arena-exit">Повернутися до слів</button>
+          </div>
+        </section>
       `;
     }
 
+    const step = g.steps[g.idx];
+    const isBlitz = g.mode === 'blitz';
+    const pct = isBlitz
+      ? Math.max(0, Math.round((g.timeLeft / 60) * 100))
+      : Math.round(((g.idx + (g.quizChecked ? 1 : 0)) / g.steps.length) * 100);
+
+    const hudHtml = `
+      <div class="game-hud">
+        <button type="button" class="btn btn-sm" id="btn-arena-exit">✕</button>
+        <div class="progress-track" style="flex:1;margin:0">
+          <div id="blitz-bar-fill" class="progress-fill" style="width:${pct}%"></div>
+        </div>
+        ${isBlitz ? `<span id="blitz-timer-text" class="badge badge-amber">${g.timeLeft}с</span>` : `<span class="muted" style="font-size:12px">${g.idx + 1}/${g.steps.length}</span>`}
+        <span class="combo-pill ${g.combo >= 2 ? 'pop' : ''}">🔥 ×${g.combo}</span>
+        <span class="badge badge-turq">+${g.roundXp}</span>
+      </div>
+    `;
+
+    if (step.kind === 'quiz') {
+      const selectedOpt = g.selectedOptionIdx !== null ? step.options[g.selectedOptionIdx] : null;
+      return `
+        ${hudHtml}
+        <section class="card card-accent">
+          <div class="arena-prompt">
+            <span class="badge">${esc(step.word.cat)}</span>
+            <div class="muted" style="margin-top:8px">${esc(step.promptSub)}</div>
+            ${
+              step.isListen
+                ? `<div style="margin:12px 0"><button type="button" class="btn btn-primary" data-speak-msg="${esc(step.audioText)}">${SVG_VOL_SM} Послухати ще раз</button></div>`
+                : `<div class="arena-word">${esc(step.prompt)}</div>`
+            }
+            ${
+              !step.isListen && step.mode === 'tr_to_uk'
+                ? `<button type="button" class="btn btn-sm btn-ghost" data-speak-msg="${esc(step.audioText)}">${SVG_VOL_SM} Озвучити</button>`
+                : ''
+            }
+          </div>
+
+          <div>
+            ${step.options
+              .map((opt, oIdx) => {
+                let cls = 'quiz-opt';
+                if (g.quizChecked) {
+                  if (opt.isCorrect) cls += ' correct';
+                  else if (oIdx === g.selectedOptionIdx) cls += ' wrong';
+                }
+                return `<button type="button" class="${cls}" data-quiz-pick="${oIdx}" ${g.quizChecked ? 'disabled' : ''}><span>${esc(opt.label)}</span></button>`;
+              })
+              .join('')}
+          </div>
+
+          ${
+            g.quizChecked
+              ? `
+            <div class="verdict-box ${selectedOpt?.isCorrect ? 'verdict-ok' : 'verdict-err'}">
+              <strong>${selectedOpt?.isCorrect ? '✓ Точно!' : '✗ Запам’ятаємо це слово'}</strong><br>
+              <strong>${esc(step.word.tr)}</strong> — ${esc(step.word.uk)}
+              ${step.word.exTr ? `<div class="muted" style="margin-top:4px;font-size:12px">${esc(step.word.exTr)} (${esc(step.word.exUk || '')})</div>` : ''}
+            </div>
+            <button type="button" class="btn btn-primary btn-block" id="btn-arena-next" style="margin-top:10px">Далі →</button>
+          `
+              : ''
+          }
+        </section>
+      `;
+    }
+
+    if (step.kind === 'match') {
+      const matchedCount = g.matchedIds.length;
+      const totalPairs = step.pairs.length;
+      return `
+        ${hudHtml}
+        <section class="card card-accent">
+          <div class="section-head">
+            <h3 class="section-title">З’єднай пари слів</h3>
+            <span class="badge badge-emerald">${matchedCount}/${totalPairs}</span>
+          </div>
+          <div class="muted">Натисни турецьке слово зліва, а потім його переклад справа:</div>
+
+          <div class="match-grid">
+            <div class="match-col">
+              ${step.left
+                .map((item) => {
+                  const isMatched = g.matchedIds.includes(item.id);
+                  const isSel = g.matchLeftId === item.id;
+                  const isWrong = g.wrongPair && g.wrongPair.leftId === item.id;
+                  return `<button type="button" class="match-tile ${isMatched ? 'matched' : ''} ${isSel ? 'selected' : ''} ${isWrong ? 'wrong' : ''}" data-match-left="${esc(item.id)}">${esc(item.text)}</button>`;
+                })
+                .join('')}
+            </div>
+            <div class="match-col">
+              ${step.right
+                .map((item) => {
+                  const isMatched = g.matchedIds.includes(item.id);
+                  const isSel = g.matchRightId === item.id;
+                  const isWrong = g.wrongPair && g.wrongPair.rightId === item.id;
+                  return `<button type="button" class="match-tile ${isMatched ? 'matched' : ''} ${isSel ? 'selected' : ''} ${isWrong ? 'wrong' : ''}" data-match-right="${esc(item.id)}">${esc(item.text)}</button>`;
+                })
+                .join('')}
+            </div>
+          </div>
+
+          ${
+            matchedCount >= totalPairs
+              ? `<button type="button" class="btn btn-primary btn-block" id="btn-arena-next" style="margin-top:14px">Чудово! Далі →</button>`
+              : ''
+          }
+        </section>
+      `;
+    }
+
+    // Letter Builder step
+    const placedStr = g.builderPicked.map((tIdx) => step.tiles[tIdx].char).join('');
+    return `
+      ${hudHtml}
+      <section class="card card-accent">
+        <div class="section-head">
+          <span class="badge">${esc(step.word.cat)}</span>
+          <button type="button" class="btn btn-sm" data-speak-msg="${esc(step.audioText)}">${SVG_VOL_SM} Послухати</button>
+        </div>
+        <div style="text-align:center;margin:8px 0">
+          <div class="muted">Збери турецьке слово по літерах:</div>
+          <div style="font-size:22px;font-weight:800;margin-top:4px">${esc(step.word.uk)}</div>
+        </div>
+
+        <div class="letter-tray">
+          ${
+            g.builderPicked.length
+              ? g.builderPicked
+                  .map(
+                    (tIdx, pos) =>
+                      `<button type="button" class="letter-tile placed" data-builder-remove="${pos}" ${g.builderVerdict ? 'disabled' : ''}>${esc(step.tiles[tIdx].char)}</button>`
+                  )
+                  .join('')
+              : `<span class="muted">Слово з ${step.targetChars.length} літер…</span>`
+          }
+        </div>
+
+        <div class="chip-row" style="justify-content:center;margin-bottom:12px">
+          ${step.tiles
+            .map((t, tIdx) =>
+              g.builderPicked.includes(tIdx)
+                ? ''
+                : `<button type="button" class="letter-tile" data-builder-add="${tIdx}" ${g.builderVerdict ? 'disabled' : ''}>${esc(t.char)}</button>`
+            )
+            .join('')}
+        </div>
+
+        ${
+          !g.builderVerdict
+            ? `
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" id="btn-builder-hint">💡 Літера</button>
+            <button type="button" class="btn btn-primary" style="flex:1" id="btn-builder-check" ${!placedStr ? 'disabled' : ''}>Перевірити</button>
+          </div>`
+            : `
+          <div class="verdict-box ${g.builderVerdict.ok ? 'verdict-ok' : 'verdict-err'}">
+            <strong>${g.builderVerdict.ok ? '✓ Правильно!' : '✗ Правильне написання:'}</strong> <strong>${esc(step.target)}</strong>
+          </div>
+          <button type="button" class="btn btn-primary btn-block" id="btn-arena-next" style="margin-top:10px">Далі →</button>
+        `
+        }
+      </section>
+    `;
+  }
+
+  function renderVocab() {
+    if (ui.vocab.game) {
+      return renderArenaActive();
+    }
+
+    const all = getAllVocab();
+    const scopedPool = getScopedVocabPool();
+    const due = getDueVocab(scopedPool);
     const categories = ['Усі', 'Мої з діалогів', ...new Set(Data.VOCAB.map((w) => w.cat))];
     const q = Engine.toTrLower(ui.vocab.search.trim());
     const filtered = all.filter((w) => {
@@ -1174,15 +1681,52 @@
       <section class="card card-accent">
         <div class="section-head">
           <div>
-            <h2 class="section-title">Повторення слів (SRS)</h2>
-            <div class="muted">На сьогодні до повторення: <strong>${due.length}</strong> із ${all.length}</div>
+            <h2 class="section-title">Ігрова арена слів</h2>
+            <div class="muted">Вибір: <strong>${esc(ui.vocab.category)}</strong> · ${due.length} до повторення</div>
           </div>
           <button type="button" class="btn btn-sm" id="btn-vocab-add">+ Своє</button>
         </div>
-        <button type="button" class="btn btn-primary btn-block" id="btn-srs-start" ${due.length ? '' : 'disabled'}>
-          ${due.length ? `🃏 Повторити зараз (${Math.min(10, due.length)} слів)` : '✓ Усі слова на сьогодні повторено!'}
+        <div class="stats-grid-3" style="margin:10px 0 12px">
+          <div class="stat-box">
+            <div class="stat-val" style="color:var(--turq)">+${state.todayXp || 0}</div>
+            <div class="stat-lbl">XP сьогодні</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">${state.xp || 0}</div>
+            <div class="stat-lbl">Усього XP</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">${state.blitzBest || 0}</div>
+            <div class="stat-lbl">Рекорд бліцу</div>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary btn-block" id="btn-arena-mix">
+          ▶ Грати Мікс-раунд (10 кроків)
         </button>
       </section>
+
+      <div class="mode-grid">
+        <button type="button" class="mode-card" data-arena-start="quiz">
+          <span class="mode-ico">🎯</span>
+          <span class="mode-title">Вікторина</span>
+          <span class="mode-sub">Підступні варіанти TR ↔ UK</span>
+        </button>
+        <button type="button" class="mode-card" data-arena-start="match">
+          <span class="mode-ico">🧩</span>
+          <span class="mode-title">Пари (Match)</span>
+          <span class="mode-sub">З’єднай 5 пар слів</span>
+        </button>
+        <button type="button" class="mode-card" data-arena-start="blitz">
+          <span class="mode-ico">⚡</span>
+          <span class="mode-title">Бліц 60 сек</span>
+          <span class="mode-sub">На швидкість та комбо</span>
+        </button>
+        <button type="button" class="mode-card" data-arena-start="builder">
+          <span class="mode-ico">✍️</span>
+          <span class="mode-title">Збери слово</span>
+          <span class="mode-sub">Конструктор по літерах</span>
+        </button>
+      </div>
 
       <input id="vocab-search-input" class="text-input" type="search" placeholder="Пошук слова турецькою або українською…" value="${esc(ui.vocab.search)}">
 
@@ -1204,11 +1748,14 @@
                   return `
                     <div class="vocab-row">
                       <div style="flex:1;min-width:0">
-                        <div style="font-size:15px;font-weight:800">${esc(w.tr)} <span class="badge" style="margin-left:4px">📦${box}</span></div>
-                        <div style="font-size:13.5px;color:#5EEAD4">${esc(w.uk)}</div>
+                        <div style="font-size:15px;font-weight:700;display:flex;align-items:center;flex-wrap:wrap">
+                          <span>${esc(w.tr)}</span>
+                          ${renderMasteryDots(box)}
+                        </div>
+                        <div style="font-size:13.5px;color:var(--turq)">${esc(w.uk)}</div>
                         ${w.exTr ? `<div class="muted" style="font-size:12px">${esc(w.exTr)}</div>` : ''}
                       </div>
-                      <button type="button" class="icon-btn" data-speak-msg="${esc(w.tr)}" title="Озвучити">🔊</button>
+                      <button type="button" class="icon-btn" data-speak-msg="${esc(w.tr)}" title="Озвучити">${SVG_VOL_SM}</button>
                     </div>
                   `;
                 })
@@ -1256,14 +1803,14 @@
     const currentKey = getApiKey();
     openModal(`
       <div class="section-head">
-        <h3 class="section-title">⚙️ Налаштування та Google AI</h3>
+        <h3 class="section-title">Налаштування та Google AI</h3>
         <button type="button" class="btn btn-sm" id="btn-modal-close">✕</button>
       </div>
 
       <div class="card" style="margin-bottom:12px">
-        <div style="font-size:14px;font-weight:800;margin-bottom:6px">🔑 Безкоштовний ключ Google AI Studio</div>
+        <div style="font-size:14px;font-weight:700;margin-bottom:6px">Безкоштовний ключ Google AI Studio</div>
         <p class="muted" style="margin:0 0 8px">
-          1. Відкрий <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:#5EEAD4">aistudio.google.com/apikey</a> → <strong>Create API key</strong> (безкоштовно, без картки).<br>
+          1. Відкрий <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--turq)">aistudio.google.com/apikey</a> → <strong>Create API key</strong>.<br>
           2. Ключ зберігається <strong>тільки на твоєму iPhone</strong> і не потрапляє на GitHub.
         </p>
         <div style="display:flex;gap:6px;margin-bottom:8px">
@@ -1278,12 +1825,18 @@
       </div>
 
       <div class="card" style="margin-bottom:12px">
+        <label class="muted" style="display:block;margin-bottom:4px">Тема інтерфейсу:</label>
+        <select id="set-theme" class="select-input" style="margin-bottom:10px">
+          <option value="dark" ${state.theme !== 'light' ? 'selected' : ''}>Темна (мінімал)</option>
+          <option value="light" ${state.theme === 'light' ? 'selected' : ''}>Світла (мінімал)</option>
+        </select>
+
         <label class="muted" style="display:block;margin-bottom:4px">Модель AI (Free Tier):</label>
         <select id="set-ai-model" class="select-input" style="margin-bottom:10px">
           <option value="auto" ${state.aiModel === 'auto' ? 'selected' : ''}>Автовибір найкращої Flash-моделі (рекомендовано)</option>
-          <option value="gemini-2.5-flash" ${state.aiModel === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash</option>
           <option value="gemini-2.5-flash-lite" ${state.aiModel === 'gemini-2.5-flash-lite' ? 'selected' : ''}>gemini-2.5-flash-lite</option>
           <option value="gemini-3.5-flash-lite" ${state.aiModel === 'gemini-3.5-flash-lite' ? 'selected' : ''}>gemini-3.5-flash-lite</option>
+          <option value="gemini-2.5-flash" ${state.aiModel === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash</option>
           <option value="gemini-3.8-flash" ${state.aiModel === 'gemini-3.8-flash' ? 'selected' : ''}>gemini-3.8-flash</option>
         </select>
 
@@ -1302,7 +1855,7 @@
       </div>
 
       <div class="card" style="margin-bottom:12px">
-        <div style="font-size:14px;font-weight:800;margin-bottom:6px">📅 Нагадування для Календаря iPhone</div>
+        <div style="font-size:14px;font-weight:700;margin-bottom:6px">Нагадування для Календаря iPhone</div>
         <div style="display:flex;gap:8px;align-items:center">
           <input id="set-ics-time" class="text-input" type="time" value="19:30" style="width:auto">
           <button type="button" class="btn btn-sm" style="flex:1" id="btn-download-ics">Додати в Календар (.ics)</button>
@@ -1310,7 +1863,7 @@
       </div>
 
       <div class="card">
-        <div style="font-size:14px;font-weight:800;margin-bottom:8px">💾 Резервна копія прогресу (без API-ключа)</div>
+        <div style="font-size:14px;font-weight:700;margin-bottom:8px">Резервна копія прогресу (без API-ключа)</div>
         <div class="btn-row">
           <button type="button" class="btn btn-sm" style="flex:1" id="btn-export-json">Експорт JSON</button>
           <label class="btn btn-sm" style="flex:1;cursor:pointer">
@@ -1338,7 +1891,7 @@
       'DURATION:PT10M',
       'RRULE:FREQ=DAILY',
       'SUMMARY:🇹🇷 Турецька 10 хв — Türkçe LEGO',
-      'DESCRIPTION:1 урок Петрова або 1 живий діалог Аланії вголос!',
+      'DESCRIPTION:1 раунд слів або 1 живий діалог Аланії вголос!',
       'END:VEVENT',
       'END:VCALENDAR',
     ].join('\r\n');
@@ -1367,13 +1920,12 @@
 
   // ===================== EVENT DELEGATION =====================
   document.addEventListener('click', async (e) => {
-    const target = e.target.closest('button, [data-mission-id], [data-open-lesson], [data-open-scenario], #flashcard-box');
+    const target = e.target.closest('button, [data-mission-id], [data-open-lesson], [data-open-scenario]');
     if (!target) {
       if (e.target.id === 'modal-overlay') closeModal();
       return;
     }
 
-    // Special keyboard key click
     if (target.dataset.trChar !== undefined) {
       const kb = target.closest('[data-kb-target]');
       const inputEl = kb ? document.getElementById(kb.dataset.kbTarget) : null;
@@ -1382,14 +1934,12 @@
       return;
     }
 
-    // Bottom tabs
     if (target.classList.contains('tab-btn')) {
       Audio.playUiTone('tap');
       switchTab(target.dataset.tab);
       return;
     }
 
-    // Topbar
     if (target.id === 'btn-sound-global') {
       state.soundMuted = !state.soundMuted;
       saveState();
@@ -1427,7 +1977,7 @@
       state.completedMissions[id] = !state.completedMissions[id];
       if (state.completedMissions[id]) {
         Audio.playUiTone('ok');
-        bumpActivity(15, 1);
+        bumpActivity(15, 1, 15);
       } else {
         saveState();
       }
@@ -1464,17 +2014,17 @@
       ui.lego.tense = tenses[Math.floor(Math.random() * tenses.length)];
       ui.lego.polarity = pols[Math.floor(Math.random() * pols.length)];
       Audio.playUiTone('tap');
-      bumpActivity(10, 1);
+      bumpActivity(10, 1, 5);
       render();
       return;
     }
     if (target.id === 'btn-lego-speak' || target.id === 'btn-spatial-speak') {
-      bumpActivity(10, 1);
+      bumpActivity(10, 1, 2);
       speakTr(target.dataset.text, 1.0);
       return;
     }
     if (target.id === 'btn-lego-slow') {
-      bumpActivity(10, 1);
+      bumpActivity(10, 1, 2);
       speakTr(target.dataset.text, 0.75);
       return;
     }
@@ -1542,6 +2092,53 @@
         renderLessonOverlay();
         return;
       }
+      if (target.dataset.lrTypeMode && !lr.checked) {
+        lr.typeUseBlocks = target.dataset.lrTypeMode === 'blocks';
+        renderLessonOverlay();
+        return;
+      }
+      if (target.dataset.lrTadd !== undefined && !lr.checked) {
+        const idx = Number(target.dataset.lrTadd);
+        if (!lr.typeAssembledIdx.includes(idx)) {
+          lr.typeAssembledIdx.push(idx);
+          Audio.playUiTone('tap');
+          renderLessonOverlay();
+        }
+        return;
+      }
+      if (target.dataset.lrTremove !== undefined && !lr.checked) {
+        lr.typeAssembledIdx.splice(Number(target.dataset.lrTremove), 1);
+        Audio.playUiTone('tap');
+        renderLessonOverlay();
+        return;
+      }
+      if (target.id === 'btn-lr-hint-word' && !lr.checked) {
+        const d = lr.lesson.drills[lr.drillIdx];
+        ensureLessonTypePuzzle(lr, d);
+        if (lr.typeUseBlocks && lr.typePuzzle) {
+          const nextPos = lr.typeAssembledIdx.length;
+          const expectedTok = lr.typePuzzle.answerTokens[nextPos];
+          if (expectedTok) {
+            const foundIdx = lr.typePuzzle.bankTokens.findIndex(
+              (tok, idx) => !lr.typeAssembledIdx.includes(idx) && tok.text === expectedTok
+            );
+            if (foundIdx >= 0) {
+              lr.typeAssembledIdx.push(foundIdx);
+              Audio.playUiTone('tap');
+              renderLessonOverlay();
+            }
+          }
+        } else {
+          const ansWords = d.expected.split(/\s+/).filter(Boolean);
+          const curWords = (lr.typedInput || '').trim().split(/\s+/).filter(Boolean);
+          if (curWords.length < ansWords.length) {
+            lr.typedInput = [...curWords, ansWords[curWords.length]].join(' ');
+            Audio.playUiTone('tap');
+            renderLessonOverlay();
+          }
+        }
+        return;
+      }
       if (target.id === 'btn-lr-speak') {
         speakTr(target.dataset.text, 1.0);
         return;
@@ -1563,8 +2160,17 @@
           }
           ok = Engine.normalizeTurkish(userSentence) === Engine.normalizeTurkish(d.answerBlocks.join(' '));
         } else {
-          const val = document.getElementById('lr-type-input')?.value || lr.typedInput;
-          lr.typedInput = val;
+          let val = '';
+          if (lr.typeUseBlocks && lr.typePuzzle) {
+            val = lr.typeAssembledIdx.map((i) => lr.typePuzzle.bankTokens[i].text).join(' ');
+            if (!val) {
+              showToast('Збери речення зі слів');
+              return;
+            }
+          } else {
+            val = document.getElementById('lr-type-input')?.value || lr.typedInput;
+            lr.typedInput = val;
+          }
           const cmp = Engine.compareTurkishAnswer(val, d.expected, d.acceptAlts);
           ok = cmp.status === 'exact' || cmp.status === 'diacritics';
         }
@@ -1576,7 +2182,7 @@
         } else {
           Audio.playUiTone('err');
         }
-        bumpActivity(25, 1);
+        bumpActivity(25, 1, ok ? 10 : 3);
         renderLessonOverlay();
         return;
       }
@@ -1586,11 +2192,13 @@
           lr.selectedOption = null;
           lr.assembledBlocks = [];
           lr.typedInput = '';
+          lr.typePuzzleKey = '';
+          lr.typeAssembledIdx = [];
           lr.checked = false;
           renderLessonOverlay();
         } else {
           state.completedLessons[lr.lesson.id] = true;
-          saveState();
+          bumpActivity(30, 0, 25);
           Audio.playUiTone('fanfare');
           lr.stage = 'done';
           renderLessonOverlay();
@@ -1725,14 +2333,66 @@
       ui.drill.verdict = null;
       ui.drill.listenRevealed = false;
       ui.drill.spellVerdict = null;
+      ui.drill.puzzleKey = '';
+      ui.drill.assembledIdx = [];
       Audio.playUiTone('tap');
       render();
+      return;
+    }
+    if (target.dataset.drillInputMode) {
+      ui.drill.useBlocks = target.dataset.drillInputMode === 'blocks';
+      render();
+      return;
+    }
+    if (target.dataset.drillTadd !== undefined) {
+      const idx = Number(target.dataset.drillTadd);
+      if (!ui.drill.assembledIdx.includes(idx)) {
+        ui.drill.assembledIdx.push(idx);
+        Audio.playUiTone('tap');
+        render();
+      }
+      return;
+    }
+    if (target.dataset.drillTremove !== undefined) {
+      ui.drill.assembledIdx.splice(Number(target.dataset.drillTremove), 1);
+      Audio.playUiTone('tap');
+      render();
+      return;
+    }
+    if (target.id === 'btn-drill-hint-word') {
+      const list = getFilteredDrills();
+      const cur = list[ui.drill.idx % list.length];
+      ensureDrillSentencePuzzle(cur);
+      if (ui.drill.useBlocks && ui.drill.sentencePuzzle) {
+        const nextPos = ui.drill.assembledIdx.length;
+        const expectedTok = ui.drill.sentencePuzzle.answerTokens[nextPos];
+        if (expectedTok) {
+          const foundIdx = ui.drill.sentencePuzzle.bankTokens.findIndex(
+            (tok, idx) => !ui.drill.assembledIdx.includes(idx) && tok.text === expectedTok
+          );
+          if (foundIdx >= 0) {
+            ui.drill.assembledIdx.push(foundIdx);
+            Audio.playUiTone('tap');
+            render();
+          }
+        }
+      } else {
+        const ansWords = cur.tr.split(/\s+/).filter(Boolean);
+        const curWords = (ui.drill.input || '').trim().split(/\s+/).filter(Boolean);
+        if (curWords.length < ansWords.length) {
+          ui.drill.input = [...curWords, ansWords[curWords.length]].join(' ');
+          Audio.playUiTone('tap');
+          render();
+        }
+      }
       return;
     }
     if (target.dataset.drillLevel) {
       ui.drill.level = target.dataset.drillLevel;
       ui.drill.idx = 0;
       ui.drill.input = '';
+      ui.drill.puzzleKey = '';
+      ui.drill.assembledIdx = [];
       ui.drill.verdict = null;
       ui.drill.listenRevealed = false;
       render();
@@ -1755,6 +2415,8 @@
       const list = getFilteredDrills();
       ui.drill.idx = (ui.drill.idx + 1) % list.length;
       ui.drill.input = '';
+      ui.drill.puzzleKey = '';
+      ui.drill.assembledIdx = [];
       ui.drill.verdict = null;
       ui.drill.listenRevealed = false;
       render();
@@ -1763,9 +2425,17 @@
     if (target.id === 'btn-drill-check') {
       const list = getFilteredDrills();
       const cur = list[ui.drill.idx % list.length];
-      const inpVal = document.getElementById('drill-text-input')?.value || ui.drill.input;
-      ui.drill.input = inpVal;
-      const cmp = Engine.compareTurkishAnswer(inpVal, cur.tr, cur.acceptAlts);
+      let userAnswer = '';
+      if (ui.drill.useBlocks && ui.drill.sentencePuzzle) {
+        userAnswer = ui.drill.assembledIdx
+          .map((i) => ui.drill.sentencePuzzle.bankTokens[i].text)
+          .join(' ');
+      } else {
+        userAnswer = document.getElementById('drill-text-input')?.value || ui.drill.input;
+        ui.drill.input = userAnswer;
+      }
+
+      const cmp = Engine.compareTurkishAnswer(userAnswer, cur.tr, cur.acceptAlts);
       const mapBox = {
         exact: { cls: 'verdict-ok', title: '✓ Супер! Точно!' },
         diacritics: { cls: 'verdict-warn', title: '⚠️ Майже ідеально (турецькі літери)' },
@@ -1777,8 +2447,9 @@
         title: mapBox.title,
         message: cmp.hintUk,
       };
-      Audio.playUiTone(cmp.status === 'exact' || cmp.status === 'diacritics' ? 'ok' : 'err');
-      bumpActivity(20, 1);
+      const isGood = cmp.status === 'exact' || cmp.status === 'diacritics';
+      Audio.playUiTone(isGood ? 'ok' : 'err');
+      bumpActivity(20, 1, isGood ? 10 : 2);
       render();
       return;
     }
@@ -1801,7 +2472,7 @@
               transcript: spoken,
               message: cmp.hintUk,
             };
-            bumpActivity(20, 1);
+            bumpActivity(20, 1, 10);
             render();
           } catch (err) {
             ui.drill.recording = false;
@@ -1809,7 +2480,7 @@
             render();
           }
         } else {
-          showToast('Для перевірки голосу встав безкоштовний AI-ключ у ⚙️ або вводь текст');
+          showToast('Для перевірки голосу встав безкоштовний AI-ключ у ⚙️ або збирай з блоків');
         }
         return;
       }
@@ -1852,11 +2523,9 @@
             transcript: res.transcript_tr,
             message: res.feedback_uk,
           };
-          if (!state.aiVerified) {
-            state.aiVerified = true;
-          }
+          if (!state.aiVerified) state.aiVerified = true;
           Audio.playUiTone(res.is_correct ? 'ok' : 'err');
-          bumpActivity(25, 1);
+          bumpActivity(25, 1, res.is_correct ? 15 : 5);
           render();
         } catch (err) {
           ui.drill.recording = false;
@@ -1871,7 +2540,7 @@
       const ok = target.dataset.spellPick === item.correctChar;
       ui.drill.spellVerdict = { ok };
       Audio.playUiTone(ok ? 'ok' : 'err');
-      bumpActivity(10, 1);
+      bumpActivity(10, 1, ok ? 8 : 2);
       render();
       return;
     }
@@ -1882,60 +2551,192 @@
       return;
     }
 
-    // Vocab tab
-    if (target.id === 'btn-srs-start') {
-      const due = getDueVocab().slice(0, 10);
-      if (!due.length) return;
-      ui.vocab.reviewQueue = due;
-      ui.vocab.reviewIdx = 0;
-      ui.vocab.flipped = false;
-      ui.vocab.reviewActive = true;
-      render();
-      speakTr(due[0].tr, 1.0);
-      return;
-    }
-    if (target.id === 'btn-srs-exit') {
-      ui.vocab.reviewActive = false;
-      render();
-      return;
-    }
-    if (target.id === 'flashcard-box') {
-      ui.vocab.flipped = !ui.vocab.flipped;
+    // Vocab Word Arena
+    if (target.id === 'btn-arena-mix') {
       Audio.playUiTone('tap');
+      startArena('mix');
+      return;
+    }
+    if (target.dataset.arenaStart) {
+      Audio.playUiTone('tap');
+      startArena(target.dataset.arenaStart);
+      return;
+    }
+    if (target.id === 'btn-arena-exit') {
+      stopArenaTimers();
+      ui.vocab.game = null;
       render();
       return;
     }
-    if (target.dataset.srsGrade) {
-      const item = ui.vocab.reviewQueue[ui.vocab.reviewIdx];
-      if (item) {
-        const curBox = state.srs[item.id]?.box || 1;
-        let nextBox = curBox;
-        if (target.dataset.srsGrade === 'again') nextBox = 1;
-        else if (target.dataset.srsGrade === 'hard') nextBox = Math.max(1, curBox);
-        else nextBox = Math.min(5, curBox + 1);
+    if (target.id === 'btn-arena-next') {
+      advanceArenaStep();
+      return;
+    }
+    if (target.dataset.quizPick !== undefined && ui.vocab.game && !ui.vocab.game.quizChecked) {
+      const g = ui.vocab.game;
+      const step = g.steps[g.idx];
+      const oIdx = Number(target.dataset.quizPick);
+      const picked = step.options[oIdx];
+      if (!picked) return;
 
-        const days = LEITNER_DAYS[nextBox] || 1;
-        const nextReview =
-          target.dataset.srsGrade === 'again'
-            ? Date.now() + 60 * 1000
-            : Date.now() + days * 24 * 60 * 60 * 1000;
-        state.srs[item.id] = { box: nextBox, nextReview };
-        bumpActivity(12, 1);
-      }
+      g.selectedOptionIdx = oIdx;
+      g.quizChecked = true;
+      g.totalAnswered += 1;
 
-      if (ui.vocab.reviewIdx + 1 < ui.vocab.reviewQueue.length) {
-        ui.vocab.reviewIdx += 1;
-        ui.vocab.flipped = false;
-        render();
-        speakTr(ui.vocab.reviewQueue[ui.vocab.reviewIdx].tr, 1.0);
+      if (picked.isCorrect) {
+        g.correctCount += 1;
+        g.combo += 1;
+        if (g.combo > g.bestCombo) g.bestCombo = g.combo;
+        const gained = 10 + (g.combo >= 3 ? 5 : 0);
+        g.roundXp += gained;
+        updateSrsFromGame(step.word.id, true);
+        bumpActivity(12, 1, gained);
+        Audio.playUiTone('ok');
+        if (g.mode === 'blitz') {
+          setTimeout(() => {
+            if (ui.vocab.game === g && !g.finished) advanceArenaStep();
+          }, 420);
+        }
       } else {
-        ui.vocab.reviewActive = false;
-        Audio.playUiTone('fanfare');
-        showToast('Сесію повторення завершено!');
-        render();
+        g.combo = 0;
+        updateSrsFromGame(step.word.id, false);
+        bumpActivity(10, 1, 0);
+        Audio.playUiTone('err');
+        // Додаємо повтор цього слова в кінець раунду (один раз за раунд)
+        if ((g.mode === 'mix' || g.mode === 'quiz') && !g.retriedIds.has(step.word.id)) {
+          g.retriedIds.add(step.word.id);
+          g.steps.push(Game.buildQuizQuestion(step.word, getAllVocab(), 'tr_to_uk'));
+        }
+      }
+      render();
+      if (g.mode !== 'blitz') {
+        speakTr(step.audioText, 1.0);
       }
       return;
     }
+
+    // Match Pairs click handlers
+    if ((target.dataset.matchLeft || target.dataset.matchRight) && ui.vocab.game) {
+      const g = ui.vocab.game;
+      const step = g.steps[g.idx];
+      if (!step || step.kind !== 'match') return;
+
+      if (target.dataset.matchLeft) {
+        if (g.matchedIds.includes(target.dataset.matchLeft)) return;
+        g.matchLeftId = g.matchLeftId === target.dataset.matchLeft ? null : target.dataset.matchLeft;
+        Audio.playUiTone('tap');
+      }
+      if (target.dataset.matchRight) {
+        if (g.matchedIds.includes(target.dataset.matchRight)) return;
+        g.matchRightId = g.matchRightId === target.dataset.matchRight ? null : target.dataset.matchRight;
+        Audio.playUiTone('tap');
+      }
+
+      if (g.matchLeftId && g.matchRightId) {
+        g.totalAnswered += 1;
+        if (g.matchLeftId === g.matchRightId) {
+          const matchedId = g.matchLeftId;
+          g.matchedIds.push(matchedId);
+          g.matchLeftId = null;
+          g.matchRightId = null;
+          g.correctCount += 1;
+          g.combo += 1;
+          if (g.combo > g.bestCombo) g.bestCombo = g.combo;
+          const gained = 8 + (g.combo >= 3 ? 4 : 0);
+          g.roundXp += gained;
+          updateSrsFromGame(matchedId, true);
+          bumpActivity(8, 1, gained);
+          Audio.playUiTone('ok');
+          const matchedPair = step.pairs.find((p) => p.id === matchedId);
+          if (matchedPair) speakTr(matchedPair.tr.split('/')[0].trim(), 1.0);
+        } else {
+          const lId = g.matchLeftId;
+          const rId = g.matchRightId;
+          g.combo = 0;
+          g.wrongPair = { leftId: lId, rightId: rId };
+          g.matchLeftId = null;
+          g.matchRightId = null;
+          updateSrsFromGame(lId, false);
+          Audio.playUiTone('err');
+          render();
+          setTimeout(() => {
+            if (ui.vocab.game === g) {
+              g.wrongPair = null;
+              render();
+            }
+          }, 420);
+          return;
+        }
+      }
+      render();
+      return;
+    }
+
+    // Letter Builder handlers
+    if (ui.vocab.game && ui.vocab.game.steps[ui.vocab.game.idx]?.kind === 'builder') {
+      const g = ui.vocab.game;
+      const step = g.steps[g.idx];
+
+      if (target.dataset.builderAdd !== undefined && !g.builderVerdict) {
+        const idx = Number(target.dataset.builderAdd);
+        if (!g.builderPicked.includes(idx)) {
+          g.builderPicked.push(idx);
+          Audio.playUiTone('tap');
+          render();
+        }
+        return;
+      }
+      if (target.dataset.builderRemove !== undefined && !g.builderVerdict) {
+        g.builderPicked.splice(Number(target.dataset.builderRemove), 1);
+        Audio.playUiTone('tap');
+        render();
+        return;
+      }
+      if (target.id === 'btn-builder-hint' && !g.builderVerdict) {
+        const nextPos = g.builderPicked.length;
+        const expectedChar = step.targetChars[nextPos];
+        if (expectedChar) {
+          const foundIdx = step.tiles.findIndex(
+            (t, idx) => !g.builderPicked.includes(idx) && t.char === expectedChar
+          );
+          if (foundIdx >= 0) {
+            g.builderPicked.push(foundIdx);
+            Audio.playUiTone('tap');
+            render();
+          }
+        }
+        return;
+      }
+      if (target.id === 'btn-builder-check' && !g.builderVerdict) {
+        const userWord = g.builderPicked.map((idx) => step.tiles[idx].char).join('');
+        const ok = Engine.toTrLower(userWord) === Engine.toTrLower(step.target);
+        g.builderVerdict = { ok };
+        g.totalAnswered += 1;
+        if (ok) {
+          g.correctCount += 1;
+          g.combo += 1;
+          if (g.combo > g.bestCombo) g.bestCombo = g.combo;
+          const gained = 14 + (g.combo >= 3 ? 6 : 0);
+          g.roundXp += gained;
+          updateSrsFromGame(step.word.id, true);
+          bumpActivity(15, 1, gained);
+          Audio.playUiTone('ok');
+        } else {
+          g.combo = 0;
+          updateSrsFromGame(step.word.id, false);
+          bumpActivity(10, 1, 0);
+          Audio.playUiTone('err');
+          if ((g.mode === 'mix' || g.mode === 'builder') && !g.retriedIds.has(step.word.id)) {
+            g.retriedIds.add(step.word.id);
+            g.steps.push(Game.buildLetterPuzzle(step.word));
+          }
+        }
+        render();
+        speakTr(step.audioText, 1.0);
+        return;
+      }
+    }
+
     if (target.dataset.vocabCat) {
       ui.vocab.category = target.dataset.vocabCat;
       render();
@@ -1996,7 +2797,7 @@
         Audio.playUiTone('ok');
         const sec = ((check.elapsedMs || 0) / 1000).toFixed(1);
         if (statusEl) {
-          statusEl.innerHTML = `<span style="color:#6EE7B7">✓ Працює! Модель <code>${esc(check.modelUsed)}</code> відповіла за ${sec} с: «${esc(check.reply)}»</span>`;
+          statusEl.innerHTML = `<span style="color:var(--emerald)">✓ Працює! Модель <code>${esc(check.modelUsed)}</code> відповіла за ${sec} с: «${esc(check.reply)}»</span>`;
         }
         render();
       } else {
@@ -2004,12 +2805,12 @@
         saveState();
         updateTopbar();
         Audio.playUiTone('err');
-        const triedInfo = check.modelUsed ? ` (перевірялась модель <code>${esc(check.modelUsed)}</code>)` : '';
+        const triedInfo = check.modelUsed ? ` (модель <code>${esc(check.modelUsed)}</code>)` : '';
         const timeoutHint = check.isTimeout
-          ? '<div style="margin-top:6px;color:#FDE68A">💡 Запит не вклався у 15 с. Спробуй вимкнути VPN/Private Relay або переключитися між Wi-Fi та мобільним інтернетом, і натисни перевірку ще раз.</div>'
+          ? '<div style="margin-top:6px;color:var(--amber)">💡 Запит не вклався у 15 с. Спробуй вимкнути VPN/Private Relay або змінити Wi-Fi/мобільну мережу.</div>'
           : '';
         if (statusEl) {
-          statusEl.innerHTML = `<span style="color:#FDA4AF">✗ Помилка${triedInfo}: ${esc(check.errorMessage)}</span>${timeoutHint}`;
+          statusEl.innerHTML = `<span style="color:var(--coral)">✗ Помилка${triedInfo}: ${esc(check.errorMessage)}</span>${timeoutHint}`;
         }
         render();
       }
@@ -2042,6 +2843,12 @@
       render();
       return;
     }
+    if (t.id === 'set-theme') {
+      state.theme = t.value === 'light' ? 'light' : 'dark';
+      saveState();
+      applyTheme();
+      return;
+    }
     if (t.id === 'set-ai-model') {
       state.aiModel = t.value;
       saveState();
@@ -2065,6 +2872,7 @@
           const parsed = JSON.parse(String(reader.result || '{}'));
           state = { ...defaultState(), ...parsed };
           saveState();
+          applyTheme();
           updateTopbar();
           closeModal();
           render();
@@ -2104,14 +2912,13 @@
     }
   });
 
-  // Register Service Worker for offline PWA support
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     });
   }
 
-  // Initial boot
+  applyTheme();
   updateTopbar();
   render();
 })();
